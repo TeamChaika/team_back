@@ -320,6 +320,19 @@ def test_projection_rollover_unknown_money_empty_and_bounded_last_good():
     assert overview(raw, now=before)["venues"][0]["open"]["total"] == 0
 
 
+def test_closed_cash_shift_carries_the_previous_aggregate_without_promoting_it():
+    now = datetime(2026, 1, 2, 19, tzinfo=UTC)
+    raw = payload(now)
+    previous = {"asOf": (now - timedelta(hours=2)).isoformat(), "count": 2, "total": 50}
+    raw["sources"]["Italiaof2"].update(state="cash_shift_closed", lastKnown=previous)
+    venue = overview(raw, now=now)["venues"][0]
+    assert venue["open"]["state"] == "cash_shift_closed"
+    assert venue["open"]["lastKnown"] == previous
+    assert venue["open"]["count"] is venue["open"]["total"] is None
+    assert not venue["open"]["complete"]
+    assert venue["closed"]["complete"] and "lastKnown" not in venue["closed"]
+
+
 @pytest.mark.parametrize("value", [None, True, "10", float("nan"), float("inf"), 10**1000])
 def test_projection_unknown_or_nonfinite_money_never_becomes_a_total(value):
     now = datetime(2026, 1, 2, 9, tzinfo=UTC)

@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from test_portal import USER, FakeRepository, login, provider
 
 from app.core.config import Settings
+from app.integrations.iiko.shift_sources import SourceReadError
 from app.portal import create_portal
 from app.web import shift_now
 from app.web.repository import Scope
@@ -302,6 +303,11 @@ def test_outage_backoff_expiry_sanitization_and_recovery(settings, caplog):
         payload = service.get(scope)
         assert payload["snapshots"] == []
         assert payload["sources"]["Italiaof2"]["expired"] is True
+        assert payload["sources"]["Italiaof2"]["lastKnown"] == {
+            "asOf": "2026-01-02T12:00:00+03:00",
+            "count": 1,
+            "total": 10,
+        }
         assert payload["closedDay"]["snapshots"]
         wait_for_workers(service)
         clock[0] += 1201
@@ -316,6 +322,93 @@ def test_outage_backoff_expiry_sanitization_and_recovery(settings, caplog):
         assert payload["snapshots"] and payload["closedDay"]["snapshots"]
         assert payload["sources"]["Italiaof2"]["state"] == "ok"
         assert payload["sources"]["Italiaof2"]["expired"] is False
+    finally:
+        service.close()
+
+
+def test_confirmed_cash_shift_closed_survives_without_live_orders_and_recovers(settings):
+    repo = Repository()
+    repo.grants = (D,)
+    scope = repo.scope(USER, D)
+    settings = settings.model_copy(
+        update={
+            "shift_now_pos_teriyaki_url": "https://till-d.example.invalid/api",
+            "shift_now_pos_teriyaki_department_id": D,
+            "pos_teriyaki_tunnel_secret": settings.iiko_password,
+        }
+    )
+    clock = [100.0]
+    open_state = ["available"]
+    cache = {}
+    store = SimpleNamespace(
+        read=lambda source, department: cache.get((source, department)),
+        save=lambda source, department, value: cache.__setitem__((source, department), value),
+    )
+
+    def read_open(source):
+        if open_state[0] != "available":
+            raise SourceReadError(source, "login", "HTTP 503", retryable=True)
+        return snapshot(source)
+
+    def read_closed(day, sources):
+        return [
+            {**snapshot(source, day), "cashShiftClosed": open_state[0] == "closed"}
+            for source in sources
+        ]
+
+    def new_service():
+        return service_for(
+            settings,
+            repo,
+            clock=lambda: clock[0],
+            read_open=read_open,
+            read_closed=read_closed,
+            last_known_store=store,
+        )
+
+    first = new_service()
+    try:
+        first.get(scope)
+        wait_for_workers(first)
+        assert first.get(scope)["snapshots"]
+        open_state[0] = "unavailable"
+        clock[0] += 16
+        first.get(scope)
+        wait_for_workers(first)
+        outage = first.get(scope)
+        assert outage["snapshots"] == []
+        assert outage["sources"]["POS-TERIYAKI"]["state"] == "error"
+        assert outage["sources"]["POS-TERIYAKI"]["lastKnown"]["total"] == 10
+    finally:
+        first.close()
+
+    open_state[0] = "closed"
+    service = new_service()
+    try:
+        service.get(scope)
+        wait_for_workers(service)
+        report = service.get(scope)
+        status = report["sources"]["POS-TERIYAKI"]
+        assert status["state"] == "cash_shift_closed" and "detail" not in status
+        assert status["lastKnown"] == {"asOf": "2026-01-02T12:00:00+03:00", "count": 1, "total": 10}
+        assert report["snapshots"] == []
+        assert "lastKnown" not in report["closedDay"]["sources"]["POS-TERIYAKI"]
+        assert "cashShiftClosed" not in report["closedDay"]["snapshots"][0]
+
+        open_state[0] = "unavailable"
+        clock[0] += 61
+        service.get(scope)
+        wait_for_workers(service)
+        status = service.get(scope)["sources"]["POS-TERIYAKI"]
+        assert status["state"] == "error" and status["lastKnown"]["total"] == 10
+
+        open_state[0] = "available"
+        clock[0] += 61
+        service.get(scope)
+        wait_for_workers(service)
+        report = service.get(scope)
+        assert report["sources"]["POS-TERIYAKI"]["state"] == "ok"
+        assert report["snapshots"][0]["orders"]
     finally:
         service.close()
 

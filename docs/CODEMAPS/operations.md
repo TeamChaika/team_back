@@ -74,7 +74,9 @@ PID/UID и SHA файлов `snapshot_archive.py`, `sync_inventory.py`, `sync_re
 POS-W10, POS-TERIYAKI и POS-PANORAMA обязательно задать соответственно
 `CHAIKA_POS_W10_TUNNEL_SECRET`, `CHAIKA_POS_TERIYAKI_TUNNEL_SECRET` и
 `CHAIKA_POS_PANORAMA_TUNNEL_SECRET`. [Конфигурация и проверки](../shift-now.md).
-Миграции базы для этого раздела не требуются.
+Миграция [shift_open_last_known.sql](../../supabase/migrations/20261130223000_shift_open_last_known.sql)
+создаёт таблицу последних успешных агрегатов iikoFront для роли `chaika_backend`.
+Примените её перед выпуском сервера с этой функцией.
 
 - Пулы портала и документов используют [проверку SQL-сеанса](../../app/core/postgres_pool.py).
   Перед выдачей соединения выполняется `SELECT 1`. При сбое проверки пул закрывает сеанс

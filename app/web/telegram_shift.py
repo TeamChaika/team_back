@@ -107,7 +107,8 @@ def mode_snapshot(payload, source, mode, day, now):
     group = payload if mode == "open" else payload.get("closedDay") or {}
     state = group.get("sources", {}).get(source, {})
     status = state.get("state")
-    status = status if status in {"ok", "error", "waiting", "unconfigured"} else "waiting"
+    if status not in {"ok", "error", "waiting", "unconfigured", "cash_shift_closed"}:
+        status = "waiting"
     result = {
         "count": None,
         "total": None,
@@ -117,6 +118,19 @@ def mode_snapshot(payload, source, mode, day, now):
         "state": status,
         "expired": state.get("expired") is True,
     }
+    if mode == "open" and isinstance(state.get("lastKnown"), dict):
+        previous = state["lastKnown"]
+        stamp = observed(previous.get("asOf"))
+        count, total = previous.get("count"), previous.get("total")
+        if (
+            stamp is not None
+            and type(count) is int
+            and count >= 0
+            and (total is None or finite(total))
+        ):
+            result["lastKnown"] = {"asOf": stamp.isoformat(), "count": count, "total": total}
+    if mode == "open" and status == "cash_shift_closed":
+        return result, None, None
     candidates = [item for item in group.get("snapshots", []) if item.get("source") == source]
     if len(candidates) != 1:
         return result, None, None

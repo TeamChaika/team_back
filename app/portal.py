@@ -58,6 +58,7 @@ from app.web.permissions import (
 from app.web.profile import create_profile_router
 from app.web.repository import Repository, Scope, serial
 from app.web.settings import WebSettings
+from app.web.shift_last_known import PostgresShiftLastKnown
 from app.web.shift_now import ShiftNow, create_shift_now_router
 from app.web.telegram_shift import create_telegram_shift_router
 
@@ -86,7 +87,9 @@ def create_portal(
     web = web_settings or WebSettings()
     repo = repository or Repository(settings)
     shift_now = shift_now_service or ShiftNow(
-        settings, policy_reader=getattr(repo, "sync_policy", None)
+        settings,
+        policy_reader=getattr(repo, "sync_policy", None),
+        last_known_store=PostgresShiftLastKnown(settings) if repository is None else None,
     )
     limiter = LoginLimiter(web.max_login_attempts)
     chats = assistant_store or AssistantStore(repo)
@@ -632,8 +635,11 @@ def create_portal(
         kind: Literal["all", "unlinked", "linked", "receipts"] = "all",
     ):
         return repo.purchase_impact(
-            scope, (product_id, store_id, unit_id, linked),
-            analysis_department_id, all_departments, **({"kind": kind} if kind != "all" else {})
+            scope,
+            (product_id, store_id, unit_id, linked),
+            analysis_department_id,
+            all_departments,
+            **({"kind": kind} if kind != "all" else {}),
         )
 
     @app.get("/api/assistant/status")
