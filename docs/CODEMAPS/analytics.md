@@ -2,6 +2,12 @@
 
 Срез: 2026-10-03, Git `7c48c412d5f8c225af34c99193206507fae4f0f1`. Ключевая граница — сохранённая история PostgreSQL и прямые снимки iiko за сегодня.
 
+«Смена сейчас»: `/api/shift-now` → [web/shift_now.py](../../app/web/shift_now.py)
+→ [shift_sources.py](../../app/integrations/iiko/shift_sources.py) (открытые заказы)
+и [shift_closed.py](../../app/integrations/iiko/shift_closed.py) (SALES OLAP).
+Кэш в памяти, опрос по запросу 15 секунд, даты до/после 08:00 по Москве,
+ограничение возраста и Scope — [контракт](../shift-now.md).
+
 | Задача | Файлы и путь вызова |
 | --- | --- |
 | Продажи/обзор | [app/portal.py](../../app/portal.py) `/api/sales/{kind}`, `/api/overview` → [app/web/repository.py](../../app/web/repository.py) и [app/web/overview.py](../../app/web/overview.py) → `chaika.sales_report_days/reports/rows`; выдача учитывает `Scope.ids` и полноту дней |
