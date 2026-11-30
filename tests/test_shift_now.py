@@ -23,7 +23,7 @@ from app.web.shift_now import ShiftNow, closed_accounting_day
 from app.web.sync_policy import SyncPolicy
 
 A, B, OTHER = UUID(int=101), UUID(int=102), UUID(int=103)
-C, D = UUID(int=104), UUID(int=105)
+C, D, E = UUID(int=104), UUID(int=105), UUID(int=106)
 DAY = date(2026, 1, 2)
 
 
@@ -357,7 +357,12 @@ def test_calendar_date_rollover_is_moscow_eight_am():
 
 
 @pytest.mark.parametrize(
-    "source,prefix", [("POS-W10", "pos_w10"), ("POS-TERIYAKI", "pos_teriyaki")]
+    "source,prefix",
+    [
+        ("POS-W10", "pos_w10"),
+        ("POS-TERIYAKI", "pos_teriyaki"),
+        ("POS-PANORAMA", "pos_panorama"),
+    ],
 )
 def test_protected_source_keeps_department_sales_and_archive_guards(settings, source, prefix):
     config = settings.model_copy(
@@ -387,7 +392,8 @@ def test_protected_source_keeps_department_sales_and_archive_guards(settings, so
     assert service.executor is None
 
 
-def test_four_open_reads_and_one_olap_read_start_once_without_starvation(settings):
+@pytest.mark.parametrize("with_panorama", [False, True])
+def test_open_reads_and_one_olap_read_start_once_without_starvation(settings, with_panorama):
     config = settings.model_copy(
         update={
             "shift_now_pos_w10_url": "https://till-c.example.invalid/api",
@@ -400,13 +406,27 @@ def test_four_open_reads_and_one_olap_read_start_once_without_starvation(setting
     )
     repo = Repository()
     repo.grants = (A, B, C, D)
+    expected_sources = {"Italiaof2", "POS5", "POS-W10", "POS-TERIYAKI"}
+    selected_department, selected_source = D, "POS-TERIYAKI"
+    if with_panorama:
+        config = config.model_copy(
+            update={
+                "shift_now_pos_panorama_url": "https://till-e.example.invalid/api",
+                "shift_now_pos_panorama_department_id": E,
+                "pos_panorama_tunnel_secret": settings.iiko_password,
+            }
+        )
+        repo.grants += (E,)
+        expected_sources.add("POS-PANORAMA")
+        selected_department, selected_source = E, "POS-PANORAMA"
+    expected_jobs = len(expected_sources) + 1
     started, release = Event(), Event()
     calls, guard = [], Lock()
 
     def record(value):
         with guard:
             calls.append(value)
-            if len(calls) == 5:
+            if len(calls) == expected_jobs:
                 started.set()
         assert release.wait(3)
 
@@ -424,19 +444,14 @@ def test_four_open_reads_and_one_olap_read_start_once_without_starvation(setting
         assert started.wait(2)
         for _ in range(5):
             service.get(repo.scope(USER))
-        assert len(calls) == 5
-        assert set(value for value in calls if isinstance(value, str)) == {
-            "Italiaof2",
-            "POS5",
-            "POS-W10",
-            "POS-TERIYAKI",
-        }
+        assert len(calls) == expected_jobs
+        assert set(value for value in calls if isinstance(value, str)) == expected_sources
         release.set()
         wait_for_workers(service)
-        payload = service.get(repo.scope(USER, D))
+        payload = service.get(repo.scope(USER, selected_department))
         for group in (payload, payload["closedDay"]):
-            assert set(group["sources"]) == {"POS-TERIYAKI"}
-            assert [item["source"] for item in group["snapshots"]] == ["POS-TERIYAKI"]
+            assert set(group["sources"]) == {selected_source}
+            assert [item["source"] for item in group["snapshots"]] == [selected_source]
     finally:
         release.set()
         service.close()
