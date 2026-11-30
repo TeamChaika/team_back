@@ -13,7 +13,7 @@ from app.core.config import Settings
 from app.integrations.iiko import shift_closed, shift_sources
 
 DAY = date(2026, 1, 2)
-A, B, C = UUID(int=101), UUID(int=102), UUID(int=103)
+A, B, C, D = (UUID(int=value) for value in (101, 102, 103, 104))
 DEPARTMENTS = {A: "Italiaof2", B: "POS5"}
 
 
@@ -65,6 +65,10 @@ def test_duplicate_department_mapping_closes_all_sources():
 def test_blank_department_is_unconfigured():
     assert settings(shift_now_italiaof2_department_id="").shift_now_italiaof2_department_id is None
     assert settings(shift_now_pos_w10_department_id="").shift_now_pos_w10_department_id is None
+    assert (
+        settings(shift_now_pos_teriyaki_department_id="").shift_now_pos_teriyaki_department_id
+        is None
+    )
 
 
 def pos_w10_settings(**overrides):
@@ -76,6 +80,68 @@ def pos_w10_settings(**overrides):
             **overrides,
         }
     )
+
+
+def teriyaki_settings(**overrides):
+    return pos_w10_settings(
+        **{
+            "shift_now_pos_teriyaki_url": "https://till-d.example.invalid/api",
+            "shift_now_pos_teriyaki_department_id": D,
+            "pos_teriyaki_tunnel_secret": "synthetic-fourth-tunnel-secret",
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.parametrize("secret", ["", None])
+def test_teriyaki_without_own_secret_is_absent_and_cannot_poll(monkeypatch, secret):
+    values = {"pos_teriyaki_tunnel_secret": secret} if secret is not None else {}
+    config = pos_w10_settings(
+        shift_now_pos_teriyaki_url="https://till-d.example.invalid/api",
+        shift_now_pos_teriyaki_department_id=D,
+        **values,
+    )
+    monkeypatch.setattr(shift_sources, "build_opener", lambda *_: pytest.fail("Unprotected till"))
+    assert set(shift_sources.source_configuration(config)) == {"Italiaof2", "POS5", "POS-W10"}
+    with pytest.raises(shift_sources.SourceReadError):
+        shift_sources.read_snapshot("POS-TERIYAKI", config)
+
+
+def test_teriyaki_uses_existing_url_and_collision_rules():
+    assert set(shift_sources.source_configuration(teriyaki_settings())) == set(
+        shift_sources.SOURCES
+    )
+    assert (
+        shift_sources.source_configuration(
+            teriyaki_settings(shift_now_pos_teriyaki_department_id=C)
+        )
+        == {}
+    )
+    assert (
+        shift_sources.source_configuration(
+            teriyaki_settings(shift_now_pos_teriyaki_url="https://till-c.example.invalid/api")
+        )
+        == {}
+    )
+    for url in (
+        "http://till-d.example.invalid/api",
+        "https://till-d.example.invalid/api?key=test",
+        "https://user@till-d.example.invalid/api",
+        "https://till-d.example.invalid/api#test",
+        "https://till-d.example.invalid:8443/api",
+        "https://till-d.example.invalid/api/",
+    ):
+        assert set(
+            shift_sources.source_configuration(teriyaki_settings(shift_now_pos_teriyaki_url=url))
+        ) == {"Italiaof2", "POS5", "POS-W10"}
+
+
+def test_pos5_missing_secret_keeps_existing_visible_error_without_polling(monkeypatch):
+    config = settings(pos5_tunnel_secret="")
+    assert "POS5" in shift_sources.source_configuration(config)
+    monkeypatch.setattr(shift_sources, "build_opener", lambda *_: pytest.fail("Unprotected till"))
+    with pytest.raises(shift_sources.SourceReadError, match="ключ доступа не задан"):
+        shift_sources.read_snapshot("POS5", config)
 
 
 @pytest.mark.parametrize("secret", ["", None])
@@ -122,6 +188,7 @@ def test_pos_w10_uses_existing_url_and_collision_rules():
     [
         ("POS5", "X-chaika-pos5-key", "synthetic-tunnel-secret"),
         ("POS-W10", "X-chaika-pos-w10-key", "synthetic-third-tunnel-secret"),
+        ("POS-TERIYAKI", "X-chaika-pos-teriyaki-key", "synthetic-fourth-tunnel-secret"),
     ],
 )
 def test_open_transport_keeps_secret_in_header_and_logs_out(monkeypatch, source, header, secret):
@@ -143,14 +210,24 @@ def test_open_transport_keeps_secret_in_header_and_logs_out(monkeypatch, source,
                 body = ""
             yield SimpleNamespace(read=lambda *_: body.encode())
 
-    monkeypatch.setattr(shift_sources, "build_opener", lambda *_: Opener())
-    result = shift_sources.read_snapshot(source, pos_w10_settings())
+    def build_opener(*handlers):
+        assert shift_sources.NoRedirect in handlers
+        assert any(
+            isinstance(handler, shift_sources.ProxyHandler) and handler.proxies == {}
+            for handler in handlers
+        )
+        return Opener()
+
+    monkeypatch.setattr(shift_sources, "build_opener", build_opener)
+    result = shift_sources.read_snapshot(source, teriyaki_settings())
     assert result["complete"] is True
     assert len(result["orders"]) == 1
     assert len(requests) == 3
     assert all(req.get_header(header) == secret for req in requests)
-    other_header = "X-chaika-pos-w10-key" if source == "POS5" else "X-chaika-pos5-key"
-    assert all(req.get_header(other_header) is None for req in requests)
+    other_headers = {"X-chaika-pos-w10-key", "X-chaika-pos5-key", "X-chaika-pos-teriyaki-key"} - {
+        header
+    }
+    assert all(req.get_header(other) is None for req in requests for other in other_headers)
     assert all("secret" not in req.full_url for req in requests)
     assert requests[-1].get_header("Cookie") == f"key={token}"
 
