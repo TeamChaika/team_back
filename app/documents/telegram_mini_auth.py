@@ -159,7 +159,7 @@ def validate_session(raw, bot_token, *, now=None):
         if base64.urlsafe_b64encode(data).rstrip(b"=").decode() != encoded:
             reject()
         claims = strict_json(data)
-        if not isinstance(claims, dict) or set(claims) != {
+        if not isinstance(claims, dict) or set(claims) - {"scope"} != {
             "tg",
             "user",
             "portal",
@@ -169,13 +169,14 @@ def validate_session(raw, bot_token, *, now=None):
             "purpose",
         }:
             reject()
-        if (
-            claims["purpose"] != PURPOSE
-            or type(claims["portal"]) is not str
-            or str(UUID(claims["portal"])) != claims["portal"]
-            or not UUID(claims["portal"]).int
-        ):
+        if claims["purpose"] != PURPOSE:
             reject()
+        for value in (claims["portal"], claims.get("scope", claims["portal"])):
+            if not isinstance(value, str):
+                reject()
+            profile_id = UUID(value)
+            if not profile_id.int or str(profile_id) != value:
+                reject()
         for field, limit in (
             ("tg", 2**52),
             ("user", 2**63),

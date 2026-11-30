@@ -6,6 +6,7 @@ import json
 import time
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -25,6 +26,7 @@ from app.documents.service import DocumentService
 from app.documents.telegram import handle_update
 from app.documents.telegram_shift import MINI_APP_URL, PRIMARY_ORIGIN
 from app.portal import create_portal
+from app.web.auth import ACCESS_COOKIE
 from app.web.settings import WebSettings
 from app.web.shift_now import ShiftNow, closed_accounting_day
 from app.web.sync_policy import SyncPolicy
@@ -35,6 +37,12 @@ TG = 12345678
 NOW = 1800000000
 IDENTITY = {"tg": TG, "user": 7, "portal": str(USER), "revision": 3}
 ENDPOINT = "/api/shift-now/telegram"
+SALES_PROFILE = UUID(int=8)
+APP_ONLY = {
+    "telegram_id": TG,
+    "linked_profile_id": str(USER),
+    "sales_profile_id": str(SALES_PROFILE),
+}
 
 
 def signed(*, token=TOKEN, auth_date=NOW, user=None, **extra):
@@ -344,7 +352,7 @@ class PortalRepository(Repository):
 
 
 @pytest.fixture
-def setup():
+def setup(request):
     settings = Settings(
         _env_file=None,
         iiko_base_url="https://iiko.example.invalid/resto/api",
@@ -380,7 +388,11 @@ def setup():
         settings, policy_reader=repo.sync_policy, read_open=read_open, read_closed=read_closed
     )
     web = WebSettings(
-        _env_file=None, anon_key="synthetic", origin=PRIMARY_ORIGIN, documents_enabled=True
+        _env_file=None,
+        anon_key="synthetic",
+        origin=PRIMARY_ORIGIN,
+        documents_enabled=True,
+        shift_now_telegram_access=getattr(request, "param", None),
     )
     app = create_portal(
         settings,
@@ -422,6 +434,57 @@ def test_api_no_dashboard_login_and_current_scope_is_rechecked_every_poll(setup)
     assert [venue["source"] for venue in response.json()["venues"]] == ["POS5"]
     s.repo.policy = SyncPolicy(archived_departments=frozenset({str(B)}))
     assert s.client.post(ENDPOINT + "/snapshot", json={"session": session}).status_code == 403
+
+
+def distinct_profiles(repo):
+    standard_scope = repo.scope
+
+    def scope(user_id, selected=None):
+        result = standard_scope(USER, selected)
+        if user_id == SALES_PROFILE:
+            return replace(result, user={**result.user, "id": SALES_PROFILE})
+        assert user_id == USER
+        return replace(result, user={**result.user, "sections": ("transfers",)}, departments=())
+
+    repo.scope = scope
+
+
+@pytest.mark.parametrize("setup", [APP_ONLY], indirect=True)
+def test_app_only_grant_inherits_current_venue_access_without_granting_dashboard_sales(setup):
+    s = setup
+    distinct_profiles(s.repo)
+    s.repo.grants = (A,)
+    result = bootstrap(s.client)
+    assert result.status_code == 200 and "set-cookie" not in result.headers
+    session = result.json()["session"]
+    claims = auth.validate_session(session, TOKEN)
+    assert claims["portal"] == str(USER) and claims["scope"] == str(SALES_PROFILE)
+    assert [venue["source"] for venue in result.json()["shift"]["venues"]] == ["Italiaof2"]
+    wait_for_workers(s.shifts)
+    assert (
+        s.client.get("/api/shift-now", headers={"Authorization": f"Bearer {session}"}).status_code
+        == 401
+    )
+    s.client.cookies.set(ACCESS_COOKIE, "verified")
+    assert s.client.get("/api/shift-now").status_code == 403
+
+    s.repo.grants = (B,)
+    response = s.client.post(ENDPOINT + "/snapshot", json={"session": session})
+    assert [venue["source"] for venue in response.json()["venues"]] == ["POS5"]
+    s.repo.sections = ("overview",)
+    assert s.client.post(ENDPOINT + "/snapshot", json={"session": session}).status_code == 403
+    s.repo.sections = ("sales",)
+    s.web.shift_now_telegram_access = None
+    assert s.client.post(ENDPOINT + "/snapshot", json={"session": session}).status_code == 401
+
+
+@pytest.mark.parametrize("setup", [APP_ONLY], indirect=True)
+def test_app_only_grant_requires_the_expected_existing_telegram_binding(setup):
+    s = setup
+    s.documents.database.rows[0]["supabase_id"] = SALES_PROFILE
+    distinct_profiles(s.repo)
+    assert bootstrap(s.client).status_code == 403
+    assert not s.calls
 
 
 @pytest.mark.parametrize(
