@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
-from threading import Event
+from threading import Event, Lock
 from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import UUID
@@ -23,6 +23,7 @@ from app.web.shift_now import ShiftNow, closed_accounting_day
 from app.web.sync_policy import SyncPolicy
 
 A, B, OTHER = UUID(int=101), UUID(int=102), UUID(int=103)
+C = UUID(int=104)
 DAY = date(2026, 1, 2)
 
 
@@ -353,6 +354,85 @@ def test_eight_am_rollover_drops_in_flight_old_day(settings):
 def test_calendar_date_rollover_is_moscow_eight_am():
     assert closed_accounting_day(datetime(2026, 1, 3, 4, 59, 59, tzinfo=UTC)) == DAY
     assert closed_accounting_day(datetime(2026, 1, 3, 5, tzinfo=UTC)) == DAY + timedelta(days=1)
+
+
+def test_third_source_keeps_department_sales_and_archive_guards(settings):
+    config = settings.model_copy(
+        update={
+            "shift_now_pos_w10_url": "https://till-c.example.invalid/api",
+            "shift_now_pos_w10_department_id": C,
+            "pos_w10_tunnel_secret": settings.iiko_password,
+        }
+    )
+    repo = Repository()
+    service = service_for(config, repo)
+    assert "POS-W10" not in {venue["source"] for venue in service.venues(repo.scope(USER))}
+    repo.grants = (A, B, C)
+    assert service.venues(repo.scope(USER, C)) == [
+        {"source": "POS-W10", "id": str(C), "name": "Тест 104"},
+    ]
+    repo.policy = SyncPolicy(archived_departments=frozenset({str(C)}))
+    assert service.venues(repo.scope(USER, C)) == []
+    repo.policy = SyncPolicy(departments=frozenset({str(A), str(B)}))
+    assert service.venues(repo.scope(USER, C)) == []
+    repo.policy = SyncPolicy()
+    repo.sections = ("overview",)
+    assert service.venues(repo.scope(USER, C)) == []
+    repo.sections = ("sales",)
+    repo.restricted = True
+    assert service.venues(repo.scope(USER, C)) == []
+    assert service.executor is None
+
+
+def test_three_open_reads_and_one_olap_read_start_once_without_starvation(settings):
+    config = settings.model_copy(
+        update={
+            "shift_now_pos_w10_url": "https://till-c.example.invalid/api",
+            "shift_now_pos_w10_department_id": C,
+            "pos_w10_tunnel_secret": settings.iiko_password,
+        }
+    )
+    repo = Repository()
+    repo.grants = (A, B, C)
+    started, release = Event(), Event()
+    calls, guard = [], Lock()
+
+    def record(value):
+        with guard:
+            calls.append(value)
+            if len(calls) == 4:
+                started.set()
+        assert release.wait(3)
+
+    def read_open(source):
+        record(source)
+        return snapshot(source)
+
+    def read_closed(day, sources):
+        record(sources)
+        return [snapshot(source, day) for source in sources]
+
+    service = service_for(config, repo, read_open=read_open, read_closed=read_closed)
+    try:
+        service.get(repo.scope(USER))
+        assert started.wait(2)
+        for _ in range(5):
+            service.get(repo.scope(USER))
+        assert len(calls) == 4
+        assert set(value for value in calls if isinstance(value, str)) == {
+            "Italiaof2",
+            "POS5",
+            "POS-W10",
+        }
+        release.set()
+        wait_for_workers(service)
+        payload = service.get(repo.scope(USER, C))
+        for group in (payload, payload["closedDay"]):
+            assert set(group["sources"]) == {"POS-W10"}
+            assert [item["source"] for item in group["snapshots"]] == ["POS-W10"]
+    finally:
+        release.set()
+        service.close()
 
 
 def test_closed_fetch_uses_shared_lock_policy_source_check_and_idle_logout(settings, monkeypatch):
