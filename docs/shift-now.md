@@ -12,7 +12,8 @@
 Ответ сохраняет поля локального прототипа.
 
 - `venues: [{source, id, name}]` — разрешённые заведения, где `id` — UUID
-  подразделения, `source` — `Italiaof2`, `POS5` или `POS-W10`, имя берётся из текущего Scope.
+  подразделения, `source` — `Italiaof2`, `POS5`, `POS-W10` или `POS-TERIYAKI`,
+  имя берётся из текущего Scope.
 - `snapshots` и `sources` — открытые заказы и состояние каждого доступного источника.
 - `closedDay: {day, snapshots, sources}` — закрытые заказы учётной даты iiko.
 - `intervalMs: 15000` — рекомендуемый интервал следующего запроса клиента.
@@ -56,12 +57,15 @@ JSON-отчёты — `Accept: application/json`. Redirect запрещён в �
 - `CHAIKA_SHIFT_NOW_POS5_URL` и `CHAIKA_SHIFT_NOW_POS5_DEPARTMENT_ID`
 - `CHAIKA_SHIFT_NOW_POS_W10_URL`, `CHAIKA_SHIFT_NOW_POS_W10_DEPARTMENT_ID`
   и `CHAIKA_POS_W10_TUNNEL_SECRET`
+- `CHAIKA_SHIFT_NOW_POS_TERIYAKI_URL`, `CHAIKA_SHIFT_NOW_POS_TERIYAKI_DEPARTMENT_ID`
+  и `CHAIKA_POS_TERIYAKI_TUNNEL_SECRET`
 - существующие `CHAIKA_POS5_TUNNEL_SECRET` и
   `CHAIKA_IIKO_BASE_URL`, `CHAIKA_IIKO_LOGIN`, `CHAIKA_IIKO_PASSWORD`.
 
-`POS-W10` доступен только при заданном секрете туннеля. Транспорт передаёт его
-в заголовке `X-Chaika-Pos-W10-Key` во всех запросах к этой кассе, включая login
-и logout. Без секрета источник исключается до обращения к сети.
+`POS-W10` и `POS-TERIYAKI` доступны только при заданном собственном секрете туннеля.
+Транспорт передаёт ключ в отдельном заголовке `X-Chaika-Pos-W10-Key` или
+`X-Chaika-Pos-Teriyaki-Key` соответственно во всех запросах к этой кассе, включая
+login и logout. Без собственного секрета источник исключается до обращения к сети.
 Пул запускает по одному запросу открытых заказов на кассу и один общий
 запрос OLAP одновременно.
 

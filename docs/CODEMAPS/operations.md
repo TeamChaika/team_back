@@ -68,10 +68,11 @@ PID/UID и SHA файлов `snapshot_archive.py`, `sync_inventory.py`, `sync_re
 
 «Смена сейчас» работает в процессе публичного портала.
 Задания появляются только после авторизованного запроса и завершаются при shutdown.
-Приватные переменные `CHAIKA_SHIFT_NOW_{ITALIAOF2,POS5,POS_W10}_{URL,DEPARTMENT_ID}`
+Приватные переменные `CHAIKA_SHIFT_NOW_{ITALIAOF2,POS5,POS_W10,POS_TERIYAKI}_{URL,DEPARTMENT_ID}`
 задают кассы и их подразделения. Портал использует серверные реквизиты iiko
-и отдельные ключи для туннелей POS5 и POS-W10. Для подключения POS-W10 нужно
-задать `CHAIKA_POS_W10_TUNNEL_SECRET`. [Конфигурация и проверки](../shift-now.md).
+и отдельные ключи для туннелей POS5, POS-W10 и POS-TERIYAKI. Для подключения
+POS-W10 и POS-TERIYAKI обязательно задать соответственно `CHAIKA_POS_W10_TUNNEL_SECRET`
+и `CHAIKA_POS_TERIYAKI_TUNNEL_SECRET`. [Конфигурация и проверки](../shift-now.md).
 Миграции базы для этого раздела не требуются.
 
 - Пулы портала и документов используют [проверку SQL-сеанса](../../app/core/postgres_pool.py).

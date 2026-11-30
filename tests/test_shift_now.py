@@ -23,7 +23,7 @@ from app.web.shift_now import ShiftNow, closed_accounting_day
 from app.web.sync_policy import SyncPolicy
 
 A, B, OTHER = UUID(int=101), UUID(int=102), UUID(int=103)
-C = UUID(int=104)
+C, D = UUID(int=104), UUID(int=105)
 DAY = date(2026, 1, 2)
 
 
@@ -356,20 +356,23 @@ def test_calendar_date_rollover_is_moscow_eight_am():
     assert closed_accounting_day(datetime(2026, 1, 3, 5, tzinfo=UTC)) == DAY + timedelta(days=1)
 
 
-def test_third_source_keeps_department_sales_and_archive_guards(settings):
+@pytest.mark.parametrize(
+    "source,prefix", [("POS-W10", "pos_w10"), ("POS-TERIYAKI", "pos_teriyaki")]
+)
+def test_protected_source_keeps_department_sales_and_archive_guards(settings, source, prefix):
     config = settings.model_copy(
         update={
-            "shift_now_pos_w10_url": "https://till-c.example.invalid/api",
-            "shift_now_pos_w10_department_id": C,
-            "pos_w10_tunnel_secret": settings.iiko_password,
+            f"shift_now_{prefix}_url": "https://till-c.example.invalid/api",
+            f"shift_now_{prefix}_department_id": C,
+            f"{prefix}_tunnel_secret": settings.iiko_password,
         }
     )
     repo = Repository()
     service = service_for(config, repo)
-    assert "POS-W10" not in {venue["source"] for venue in service.venues(repo.scope(USER))}
+    assert source not in {venue["source"] for venue in service.venues(repo.scope(USER))}
     repo.grants = (A, B, C)
     assert service.venues(repo.scope(USER, C)) == [
-        {"source": "POS-W10", "id": str(C), "name": "Тест 104"},
+        {"source": source, "id": str(C), "name": "Тест 104"},
     ]
     repo.policy = SyncPolicy(archived_departments=frozenset({str(C)}))
     assert service.venues(repo.scope(USER, C)) == []
@@ -384,23 +387,26 @@ def test_third_source_keeps_department_sales_and_archive_guards(settings):
     assert service.executor is None
 
 
-def test_three_open_reads_and_one_olap_read_start_once_without_starvation(settings):
+def test_four_open_reads_and_one_olap_read_start_once_without_starvation(settings):
     config = settings.model_copy(
         update={
             "shift_now_pos_w10_url": "https://till-c.example.invalid/api",
             "shift_now_pos_w10_department_id": C,
             "pos_w10_tunnel_secret": settings.iiko_password,
+            "shift_now_pos_teriyaki_url": "https://till-d.example.invalid/api",
+            "shift_now_pos_teriyaki_department_id": D,
+            "pos_teriyaki_tunnel_secret": settings.iiko_password,
         }
     )
     repo = Repository()
-    repo.grants = (A, B, C)
+    repo.grants = (A, B, C, D)
     started, release = Event(), Event()
     calls, guard = [], Lock()
 
     def record(value):
         with guard:
             calls.append(value)
-            if len(calls) == 4:
+            if len(calls) == 5:
                 started.set()
         assert release.wait(3)
 
@@ -418,18 +424,19 @@ def test_three_open_reads_and_one_olap_read_start_once_without_starvation(settin
         assert started.wait(2)
         for _ in range(5):
             service.get(repo.scope(USER))
-        assert len(calls) == 4
+        assert len(calls) == 5
         assert set(value for value in calls if isinstance(value, str)) == {
             "Italiaof2",
             "POS5",
             "POS-W10",
+            "POS-TERIYAKI",
         }
         release.set()
         wait_for_workers(service)
-        payload = service.get(repo.scope(USER, C))
+        payload = service.get(repo.scope(USER, D))
         for group in (payload, payload["closedDay"]):
-            assert set(group["sources"]) == {"POS-W10"}
-            assert [item["source"] for item in group["snapshots"]] == ["POS-W10"]
+            assert set(group["sources"]) == {"POS-TERIYAKI"}
+            assert [item["source"] for item in group["snapshots"]] == ["POS-TERIYAKI"]
     finally:
         release.set()
         service.close()

@@ -17,7 +17,14 @@ from urllib.request import (
 )
 from uuid import UUID
 
-SOURCES = ("Italiaof2", "POS5", "POS-W10")
+SOURCES = ("Italiaof2", "POS5", "POS-W10", "POS-TERIYAKI")
+# Setting, request header, and whether missing credentials hide the configured source.
+# POS5 retains its existing visible error when its secret is absent.
+TUNNEL_AUTH = {
+    "POS5": ("pos5_tunnel_secret", "X-Chaika-Pos5-Key", False),
+    "POS-W10": ("pos_w10_tunnel_secret", "X-Chaika-Pos-W10-Key", True),
+    "POS-TERIYAKI": ("pos_teriyaki_tunnel_secret", "X-Chaika-Pos-Teriyaki-Key", True),
+}
 IIKO_MODULE_ID = 2050
 PAGE_SIZE = 50
 MAX_PAGES = 20
@@ -47,8 +54,11 @@ def source_configuration(settings):
     """Fail closed on incomplete, duplicate or unsafe primary-only outlet settings."""
     result = {}
     for source in SOURCES:
-        if source == "POS-W10" and not settings.pos_w10_tunnel_secret.get_secret_value():
-            continue
+        auth = TUNNEL_AUTH.get(source)
+        if auth is not None:
+            secret_setting, _, hide_if_missing = auth
+            if hide_if_missing and not getattr(settings, secret_setting).get_secret_value():
+                continue
         prefix = f"shift_now_{source.lower().replace('-', '_')}"
         base = getattr(settings, prefix + "_url", "")
         department = getattr(settings, prefix + "_department_id", None)
@@ -83,13 +93,11 @@ def read_snapshot(source: str, settings) -> dict:
         raise SourceReadError(source, "настройка", "неизвестная касса")
 
     base_headers = {"Accept": "application/json"}
-    if source in {"POS5", "POS-W10"}:
-        secret = (
-            settings.pos5_tunnel_secret if source == "POS5" else settings.pos_w10_tunnel_secret
-        ).get_secret_value()
+    if source in TUNNEL_AUTH:
+        secret_setting, header, _ = TUNNEL_AUTH[source]
+        secret = getattr(settings, secret_setting).get_secret_value()
         if not secret:
             raise SourceReadError(source, "настройка", "ключ доступа не задан")
-        header = "X-Chaika-Pos5-Key" if source == "POS5" else "X-Chaika-Pos-W10-Key"
         base_headers[header] = secret
 
     cookies = CookieJar()
