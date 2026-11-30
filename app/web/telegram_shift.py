@@ -202,11 +202,9 @@ def authorized_shift(native, repo, shifts, telegram_id, *, expected=None):
 
 def create_telegram_shift_router(repo, web, shifts):
     router = APIRouter(prefix="/api/shift-now/telegram")
-    global_attempts, address_attempts, user_attempts = (
-        WindowLimiter(600),
-        WindowLimiter(30),
-        WindowLimiter(10),
-    )
+    global_attempts = WindowLimiter(600)
+    failed_attempts = WindowLimiter(30)
+    user_attempts = WindowLimiter(10)
     polls = WindowLimiter(60, window=60)
 
     def native(request):
@@ -224,12 +222,16 @@ def create_telegram_shift_router(repo, web, shifts):
     @router.post("/session")
     async def session(request: Request):
         service = native(request)
-        global_attempts.check("all")
-        address_attempts.check(request.client.host if request.client else "unknown")
         raw = await read_credential(request, "initData")
         token = service.settings.bot_token.get_secret_value()
-        telegram_id, auth_date = credentials.validate_init_data(raw, token)
+        try:
+            telegram_id, auth_date = credentials.validate_init_data(raw, token)
+        except HTTPException:
+            # Users behind a shared ingress must still be able to start valid sessions.
+            failed_attempts.check(request.client.host if request.client else "unknown")
+            raise
         user_attempts.check(telegram_id)
+        global_attempts.check("all")
         identity, shift = await run_in_threadpool(
             authorized_shift, service, repo, shifts, telegram_id
         )

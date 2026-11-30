@@ -499,6 +499,7 @@ def test_bootstrap_limits_failures_before_binding_or_polling(setup):
     ]
     assert responses[-1].status_code == 429
     assert not s.calls and s.documents.database.calls == 0
+    assert bootstrap(s.client).status_code == 200
 
 
 def test_chunked_body_and_content_length_are_bounded_before_identity_lookup(setup):
