@@ -58,6 +58,7 @@ from app.web.permissions import (
 from app.web.profile import create_profile_router
 from app.web.repository import Repository, Scope, serial
 from app.web.settings import WebSettings
+from app.web.shift_now import ShiftNow, create_shift_now_router
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,7 @@ def create_portal(
     employee_editor=None,
     indicator_service=None,
     kitchen_heatmap_fetch=None,
+    shift_now_service=None,
     deposits_transport=None,
     documents_transport=None,
     document_service=None,
@@ -82,6 +84,9 @@ def create_portal(
     settings = settings or Settings()
     web = web_settings or WebSettings()
     repo = repository or Repository(settings)
+    shift_now = shift_now_service or ShiftNow(
+        settings, policy_reader=getattr(repo, "sync_policy", None)
+    )
     limiter = LoginLimiter(web.max_login_attempts)
     chats = assistant_store or AssistantStore(repo)
     employees = employee_editor or EmployeeEditor(settings, repo)
@@ -177,6 +182,7 @@ def create_portal(
                 await app.state.documents.client.aclose()
             if hasattr(indicators, "close"):
                 await run_in_threadpool(indicators.close)
+            await run_in_threadpool(shift_now.close)
             if repository is None:
                 await run_in_threadpool(repo.close)
             await run_in_threadpool(app.state.support_capture.close)
@@ -333,6 +339,7 @@ def create_portal(
 
     app.include_router(create_deposits_router(deposit_access, repo))
     app.include_router(create_finance_router(access, repo, live_sales))
+    app.include_router(create_shift_now_router(access, shift_now))
     app.include_router(create_documents_router(portal_access))
     app.include_router(create_commercial_invoices_router(portal_access))
     app.include_router(create_admin_router(portal_access, repo, web))
@@ -436,6 +443,7 @@ def create_portal(
                 "profit_loss_access": None,
                 "live_sales_enabled": False,
                 "kitchen_heatmap_enabled": False,
+                "shift_now_enabled": False,
                 "today": datetime.now(ZONE).date().isoformat(),
             }
         return {
@@ -456,6 +464,7 @@ def create_portal(
                 and "sales" in sections_for(scope.user)
                 and (not scope.warehouse_restricted or bool(scope.store_ids))
             ),
+            "shift_now_enabled": bool(shift_now.venues(scope)),
             "sections": sections_for(scope.user),
             "can_manage": bool(scope.user.get("is_portal_admin")),
             "low_markup_reports_enabled": bool(scope.user.get("is_portal_admin")),

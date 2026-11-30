@@ -1,0 +1,204 @@
+"""No real tills, URLs, identities or orders are used by these transport tests."""
+
+import json
+from contextlib import contextmanager
+from datetime import date
+from decimal import Decimal
+from types import SimpleNamespace
+from uuid import UUID
+
+import pytest
+
+from app.core.config import Settings
+from app.integrations.iiko import shift_closed, shift_sources
+
+DAY = date(2026, 1, 2)
+A, B = UUID(int=101), UUID(int=102)
+DEPARTMENTS = {A: "Italiaof2", B: "POS5"}
+
+
+def settings(**overrides):
+    return Settings(
+        _env_file=None,
+        **{
+            "iiko_base_url": "https://iiko.example.invalid/resto/api",
+            "iiko_login": "test",
+            "iiko_password": "synthetic",
+            "pos5_tunnel_secret": "synthetic-tunnel-secret",
+            "shift_now_italiaof2_url": "https://till-a.example.invalid/api",
+            "shift_now_italiaof2_department_id": A,
+            "shift_now_pos5_url": "https://till-b.example.invalid/api",
+            "shift_now_pos5_department_id": B,
+            **overrides,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://till.example.invalid/api",
+        "https://till.example.invalid/api/",
+        "https://till.example.invalid/api?key=value",
+        "https://test@till.example.invalid/api",
+        "https://till.example.invalid/api#fragment",
+        "https://till.example.invalid:123/api",
+        "https://till.example.invalid/wrong",
+        "",
+    ],
+)
+def test_url_validation_closes_unsafe_source(url):
+    config = shift_sources.source_configuration(settings(shift_now_italiaof2_url=url))
+    assert set(config) == {"POS5"}
+
+
+def test_duplicate_department_mapping_closes_all_sources():
+    assert shift_sources.source_configuration(settings(shift_now_pos5_department_id=A)) == {}
+    assert (
+        shift_sources.source_configuration(
+            settings(shift_now_pos5_url="https://till-a.example.invalid/api")
+        )
+        == {}
+    )
+
+
+def test_blank_department_is_unconfigured():
+    assert settings(shift_now_italiaof2_department_id="").shift_now_italiaof2_department_id is None
+
+
+def test_open_transport_keeps_secret_in_header_and_logs_out(monkeypatch):
+    requests = []
+    token = str(UUID(int=999))
+
+    class Opener:
+        @contextmanager
+        def open(self, req, timeout):
+            requests.append(req)
+            if "/login/" in req.full_url:
+                body = json.dumps(token)
+            elif "/orders?" in req.full_url:
+                body = json.dumps(
+                    [{"Id": str(UUID(int=1)), "Number": 1, "Status": "New", "ResultSum": 10}]
+                )
+            else:
+                assert req.full_url.endswith("/logout")
+                body = ""
+            yield SimpleNamespace(read=lambda *_: body.encode())
+
+    monkeypatch.setattr(shift_sources, "build_opener", lambda *_: Opener())
+    result = shift_sources.read_snapshot("POS5", settings())
+    assert result["complete"] is True
+    assert len(result["orders"]) == 1
+    assert len(requests) == 3
+    assert all(req.get_header("X-chaika-pos5-key") == "synthetic-tunnel-secret" for req in requests)
+    assert all("secret" not in req.full_url for req in requests)
+    assert requests[-1].get_header("Cookie") == f"key={token}"
+
+
+def test_open_transport_releases_session_after_invalid_page(monkeypatch):
+    stages = []
+
+    class Opener:
+        @contextmanager
+        def open(self, req, timeout):
+            path = req.full_url.split("/api")[1]
+            stages.append(path)
+            body = b'"00000000-0000-0000-0000-000000000001"' if "/login" in path else b"not-json"
+            yield SimpleNamespace(read=lambda *_: body)
+
+    monkeypatch.setattr(shift_sources, "build_opener", lambda *_: Opener())
+    with pytest.raises(shift_sources.SourceReadError):
+        shift_sources.read_snapshot("Italiaof2", settings())
+    assert stages[-1] == "/logout"
+
+
+def row(**overrides):
+    return {
+        "OpenDate.Typed": DAY.isoformat(),
+        "Department.Id": str(A),
+        "UniqOrderId.Id": str(UUID(int=1)),
+        "OrderNum": 1,
+        "CloseTime": "2026-01-02T10:00:00",
+        "DishName": "Тест",
+        "DishDiscountSumInt": Decimal("12.34"),
+        **overrides,
+    }
+
+
+def metadata():
+    data = {
+        key: {"groupingAllowed": True, "filteringAllowed": True}
+        for key in (
+            *shift_closed.ROW_FIELDS,
+            *shift_closed.DELETION_FIELDS,
+            "DishName",
+        )
+    }
+    data["DishDiscountSumInt"] = {"aggregationAllowed": True}
+    data["CloseTime"] = {"groupingAllowed": True, "type": "DATETIME"}
+    return data
+
+
+def test_closed_report_scope_and_normalization():
+    selected = {A: "Italiaof2"}
+    query = shift_closed._report_query(DAY, "CloseTime", True, selected)
+    assert query["filters"]["Department.Id"]["values"] == [str(A)]
+    result = shift_closed._normalize_report(
+        {"data": [row()], "summary": []}, DAY, "CloseTime", True, selected
+    )
+    assert len(result) == 1
+    assert result[0]["orders"][0]["total"] == 12.34
+    with pytest.raises(shift_closed.ClosedOrdersError):
+        shift_closed._normalize_report(
+            {"data": [row(**{"Department.Id": str(B)})], "summary": []},
+            DAY,
+            "CloseTime",
+            True,
+            selected,
+        )
+    with pytest.raises(shift_closed.ClosedOrdersError):
+        shift_closed._normalize_report(
+            {"data": [row(), row()], "summary": []}, DAY, "CloseTime", True, selected
+        )
+
+
+def test_closed_transport_accept_headers_scoped_report_and_logout(monkeypatch):
+    requests = []
+    token = "synthetic-session"
+
+    class Opener:
+        @contextmanager
+        def open(self, req, timeout):
+            requests.append(req)
+            if "/auth?" in req.full_url:
+                payload = token
+            elif req.full_url.endswith("/logout"):
+                payload = f"Connection released: {token}"
+            elif "/columns?" in req.full_url:
+                payload = json.dumps(metadata())
+            else:
+                assert json.loads(req.data)["filters"]["Department.Id"]["values"] == [str(A)]
+                payload = json.dumps(
+                    {"data": [row(**{"DishDiscountSumInt": "12.34"})], "summary": []}
+                )
+            yield SimpleNamespace(read=lambda *_: payload.encode())
+
+    monkeypatch.setattr(shift_closed, "build_opener", lambda *_: Opener())
+    result = shift_closed.read_closed_day(DAY, settings(), {A: "Italiaof2"})
+    assert len(result) == 1
+    assert [req.get_header("Accept") for req in requests] == [
+        "*/*",
+        "application/json",
+        "application/json",
+        "*/*",
+    ]
+    assert requests[-1].get_header("Cookie") == f"key={token}"
+
+
+def test_redirects_are_rejected():
+    assert (
+        shift_sources.NoRedirect().redirect_request(
+            None, None, 302, "", {}, "https://elsewhere.invalid"
+        )
+        is None
+    )

@@ -1,0 +1,284 @@
+"""Authorized, demand-driven shift snapshots; no order data is persisted to disk."""
+
+import logging
+import os
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta, timezone
+from functools import partial
+from threading import Lock
+from time import monotonic
+from typing import Annotated
+
+import httpx
+import psycopg
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
+
+from app.integrations.iiko.shift_closed import read_closed_day
+from app.integrations.iiko.shift_sources import read_snapshot, source_configuration
+from app.sync_references import reference_lock
+from app.web.kitchen_heatmap import verify_primary
+from app.web.permissions import sections_for
+from app.web.sync_policy import SyncPolicy, read_policy
+from app.web.warehouse_analytics import require_department_report
+
+LOG = logging.getLogger(__name__)
+MOSCOW = timezone(timedelta(hours=3), "MSK")
+INTERVAL = 15
+MAX_AGE = {"open": 300, "closed": 1200}
+
+
+def closed_accounting_day(now=None):
+    return ((now or datetime.now(MOSCOW)).astimezone(MOSCOW) - timedelta(hours=8)).date()
+
+
+def permitted_venues(settings, scope, policy=None):
+    if (
+        os.environ.get("RESTCONTROL_RUNTIME_MODE") == "tenant"
+        or not settings.iiko_configured
+        or scope.user.get("password_change_required")
+        or "sales" not in sections_for(scope.user)
+        or scope.warehouse_restricted
+    ):
+        return []
+    departments = {str(item["id"]): item for item in scope.departments}
+    allowed = {str(value) for value in scope.ids}
+    return [
+        {
+            "source": source,
+            "id": str(department),
+            "name": departments[str(department)].get("name", source),
+        }
+        for source, (_, department) in source_configuration(settings).items()
+        if str(department) in allowed
+        and str(department) in departments
+        and (
+            policy is None
+            or (str(department) not in policy.archived_departments and policy.permits([department]))
+        )
+    ]
+
+
+def fetch_closed(settings, day, sources):
+    """Share the licensed-session lock with sync, live sales and indicators."""
+    configuration = source_configuration(settings)
+    departments = {configuration[source][1]: source for source in sources}
+    with (
+        psycopg.connect(
+            settings.database_url.get_secret_value(),
+            autocommit=True,
+            connect_timeout=10,
+            application_name="chaika-shift-now",
+        ) as db,
+        reference_lock(db),
+    ):
+        verify_primary(db, settings)
+        policy = read_policy(db)
+        policy.require(departments)
+        if {str(value) for value in departments} & policy.archived_departments:
+            raise ValueError("archived_shift_venue")
+        try:
+            response = httpx.post(
+                "http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout",
+                timeout=10,
+                trust_env=False,
+            )
+            response.raise_for_status()
+            if response.json().get("state") != "logged_out":
+                raise ValueError("collector_logout_unconfirmed")
+        except httpx.ConnectError:
+            pass  # Standalone portal has no idle collector session.
+        return read_closed_day(day, settings, departments)
+
+
+class ShiftNow:
+    def __init__(
+        self,
+        settings,
+        *,
+        policy_reader=None,
+        read_open=None,
+        read_closed=None,
+        clock=monotonic,
+        now=None,
+    ):
+        self.settings = settings
+        self.policy_reader = policy_reader or SyncPolicy
+        self.read_open = read_open or partial(read_snapshot, settings=settings)
+        self.read_closed = read_closed or partial(fetch_closed, settings)
+        self.clock = clock
+        self.now = now or (lambda: datetime.now(UTC))
+        self.lock = Lock()
+        self.executor = None
+        self.stopped = False
+        self.day = None
+        self.entries = {}
+        self.open_running = set()
+        self.closed_running = False
+
+    def venues(self, scope):
+        if not permitted_venues(self.settings, scope):
+            return []
+        try:
+            policy = self.policy_reader()
+        except Exception:
+            # Optional capability must not break /me when operation settings are unavailable.
+            LOG.warning("shift_now_policy_unavailable")
+            return []
+        return permitted_venues(self.settings, scope, policy)
+
+    def get(self, scope):
+        require_department_report(scope)
+        venues = self.venues(scope)
+        if not venues:
+            raise HTTPException(403, "Нет доступных заведений для текущей смены.")
+        sources = tuple(venue["source"] for venue in venues)
+        with self.lock:
+            if self.stopped:
+                raise HTTPException(503, "Обновление смены временно недоступно.")
+            if self.executor is None:
+                self.executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="shift-now")
+            day = closed_accounting_day(self.now())
+            if self.day != day:
+                self.day = day
+                self.entries = {
+                    key: entry for key, entry in self.entries.items() if key[0] == "open"
+                }
+            now = self.clock()
+            for source in sources:
+                entry = self._entry("open", source)
+                if source not in self.open_running and now >= entry["next"]:
+                    self.open_running.add(source)
+                    self._attempt(entry)
+                    self.executor.submit(self._refresh, "open", (source,), day)
+            due = tuple(
+                source for source in sources if now >= self._entry("closed", source)["next"]
+            )
+            if due and not self.closed_running:
+                self.closed_running = True
+                for source in due:
+                    self._attempt(self._entry("closed", source))
+                self.executor.submit(self._refresh, "closed", due, day)
+            return {
+                "venues": venues,
+                **self._payload("open", sources, now),
+                "intervalMs": INTERVAL * 1000,
+                "closedDay": {"day": day.isoformat(), **self._payload("closed", sources, now)},
+            }
+
+    def _entry(self, mode, source):
+        return self.entries.setdefault(
+            (mode, source),
+            {
+                "next": 0,
+                "failures": 0,
+                "success": None,
+                "state": {"state": "waiting", "lastSuccessAt": None},
+            },
+        )
+
+    def _attempt(self, entry):
+        entry["next"] = self.clock() + INTERVAL
+        entry["state"]["lastAttemptAt"] = self.now().isoformat()
+
+    def _payload(self, mode, sources, now):
+        snapshots, states = [], {}
+        for source in sources:
+            entry = self._entry(mode, source)
+            state = entry["state"].copy()
+            expired = entry["success"] is not None and now - entry["success"] > MAX_AGE[mode]
+            state["expired"] = expired
+            if expired:
+                state.update(state="error", detail="Снимок устарел. Ожидаем обновления источника.")
+                entry.pop("snapshot", None)
+            elif "snapshot" in entry:
+                snapshots.append(deepcopy(entry["snapshot"]))
+            states[source] = state
+        return {"snapshots": snapshots, "sources": states}
+
+    def _refresh(self, mode, sources, day):
+        snapshots = None
+        try:
+            # Re-check policy when queued work begins; grants are checked by the route.
+            policy = self.policy_reader()
+            configured = source_configuration(self.settings)
+            ids = [configured[source][1] for source in sources]
+            policy.require(ids)
+            if {str(value) for value in ids} & policy.archived_departments:
+                raise ValueError("archived_shift_venue")
+            snapshots = (
+                [self.read_open(sources[0])] if mode == "open" else self.read_closed(day, sources)
+            )
+            if (
+                not isinstance(snapshots, list)
+                or len(snapshots) != len(sources)
+                or any(not isinstance(item, dict) for item in snapshots)
+                or {item.get("source") for item in snapshots} != set(sources)
+                or any(
+                    item.get("complete") is not True
+                    or not item.get("asOf")
+                    or not isinstance(item.get("orders"), list)
+                    or (mode == "closed" and item.get("day") != day.isoformat())
+                    or any(
+                        order.get("status")
+                        not in ({"New", "Bill"} if mode == "open" else {"Closed"})
+                        for order in item["orders"]
+                    )
+                    for item in snapshots
+                )
+            ):
+                raise ValueError("invalid_shift_snapshot")
+        except Exception:
+            # Never expose exception strings, URLs, credentials, response bodies or orders.
+            snapshots = None
+            LOG.warning("shift_now_%s_refresh_failed", mode)
+        with self.lock:
+            if mode == "open":
+                self.open_running.difference_update(sources)
+            else:
+                self.closed_running = False
+                if day != self.day or day != closed_accounting_day(self.now()):
+                    return
+            if self.stopped:
+                return
+            for source in sources:
+                entry = self._entry(mode, source)
+                if snapshots is None:
+                    entry["failures"] += 1
+                    entry["next"] = self.clock() + min(
+                        60, INTERVAL * 2 ** min(entry["failures"] - 1, 2)
+                    )
+                    entry["state"].update(
+                        state="error", detail="Источник временно недоступен. Повторяем обновление."
+                    )
+                else:
+                    snapshot = next(item for item in snapshots if item["source"] == source)
+                    entry.update(
+                        snapshot=deepcopy(snapshot),
+                        success=self.clock(),
+                        failures=0,
+                        next=self.clock() + INTERVAL,
+                    )
+                    entry["state"].update(state="ok", lastSuccessAt=snapshot["asOf"])
+                    entry["state"].pop("detail", None)
+
+    def close(self):
+        with self.lock:
+            self.stopped = True
+            executor = self.executor
+        if executor:
+            executor.shutdown(wait=True, cancel_futures=True)
+        with self.lock:
+            self.entries.clear()
+
+
+def create_shift_now_router(access, service):
+    router = APIRouter(prefix="/api/shift-now")
+    Access = Annotated[object, Depends(access)]
+
+    @router.get("")
+    def snapshot(scope: Access):
+        return JSONResponse(service.get(scope), headers={"Cache-Control": "no-store"})
+
+    return router

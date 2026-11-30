@@ -74,6 +74,7 @@ def section_for_path(path):
     return {
         "assistant": "purchase-prices",
         "discount-details": "sales",
+        "shift-now": "sales",
         "balance-products": "balances",
         "topology": "events",
     }.get(resource, resource)
