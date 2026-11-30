@@ -47,7 +47,7 @@ def test_cash_shift_status_reuses_verified_server_session_and_exact_register(
     def request(_client, _base, endpoint, _label, *, params, token, timeout, limit):
         assert endpoint == "v2/cashshifts/list" and token == "existing-session"
         assert params == {
-            "openDateFrom": "2025-12-31",
+            "openDateFrom": "2025-12-27",
             "openDateTo": "2026-01-02",
             "status": "ANY",
             "revisionFrom": "-1",
@@ -64,8 +64,79 @@ def test_cash_shift_status_reuses_verified_server_session_and_exact_register(
             "https://iiko.example.invalid/resto/api",
             "existing-session",
             DAY,
-            (A, B, D, 1),
+            A,
+            B,
+            frozenset({(D, 1)}),
             now=datetime(2026, 1, 2, 22, 30),
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "scenario, expected",
+    [
+        ("complete", True),
+        ("incomplete", None),
+        ("incomplete_open", False),
+        ("unknown_register", None),
+        ("previous_accounting_day", None),
+        ("duplicate_shift", None),
+        ("invalid_times", None),
+        ("outside_window", None),
+    ],
+)
+def test_cash_shift_group_requires_coverage_and_current_accounting_day(
+    monkeypatch, scenario, expected
+):
+    current = cashier_shift(
+        201, pointOfSale=str(D), openDate="2026-01-02T07:47:00", closeDate="2026-01-03T00:10:00"
+    )
+    older = cashier_shift(
+        202,
+        pointOfSale=str(D),
+        cashRegNumber=2,
+        openDate="2026-01-01T10:00:00",
+        closeDate="2026-01-01T22:00:00",
+    )
+    third = cashier_shift(
+        203, pointOfSale=str(E), openDate="2025-12-28T10:00:00", closeDate="2025-12-28T22:00:00"
+    )
+    rows = [current, older, third]
+    if scenario == "incomplete":
+        rows.pop()
+    elif scenario == "incomplete_open":
+        current["closeDate"] = None
+        rows.pop()
+    elif scenario == "unknown_register":
+        rows.append({**third, "id": str(UUID(int=204)), "pointOfSale": str(C)})
+    elif scenario == "previous_accounting_day":
+        current["closeDate"] = "2026-01-02T07:59:59"
+    elif scenario == "duplicate_shift":
+        rows.append(third)
+    elif scenario == "invalid_times":
+        third["closeDate"] = "2025-12-28T09:00:00"
+    elif scenario == "outside_window":
+        third.update(openDate="2025-12-27T10:00:00", closeDate="2025-12-28T22:00:00")
+
+    def request(*args, params, timeout, **kwargs):
+        assert params["openDateFrom"] == "2025-12-28"
+        assert params["openDateTo"] == "2026-01-03"
+        assert timeout == 1.5
+        return json.dumps(rows).encode()
+
+    monkeypatch.setattr(shift_closed, "_request", request)
+    assert (
+        shift_closed._cash_shift_closed(
+            None,
+            "https://iiko.example.invalid/resto/api",
+            "existing-session",
+            DAY,
+            A,
+            B,
+            frozenset({(D, 1), (D, 2), (E, 1)}),
+            now=datetime(2026, 1, 3, 0, 30),
+            timeout=1.5,
         )
         is expected
     )
@@ -426,6 +497,53 @@ def test_closed_transport_accept_headers_scoped_report_and_logout(monkeypatch):
         "*/*",
     ]
     assert requests[-1].get_header("Cookie") == f"key={token}"
+
+
+def test_closed_report_checks_each_cash_group_under_one_auth_and_shared_budget(monkeypatch):
+    sources = {A: "a", B: "b", C: "c", D: "d"}
+    registers = {dept: (dept, frozenset({(dept, 1)})) for dept in (E, *sources)}
+    clock = [0.0]
+    calls = []
+
+    def request(client, base, endpoint, label, *, token=None, **kwargs):
+        calls.append((endpoint, token))
+        if endpoint == "auth":
+            return b"existing-session"
+        if endpoint == "logout":
+            return b"Connection released: existing-session"
+        payload = (
+            metadata() if endpoint == "v2/reports/olap/columns" else {"data": [], "summary": []}
+        )
+        return json.dumps(payload).encode()
+
+    def cash_shift(client, base, token, day, department, group, expected, *, timeout):
+        assert day == DAY and (group, expected) == registers[department]
+        calls.append((department, token, timeout))
+        clock[0] += timeout
+        if department == A:
+            raise shift_closed.ClosedOrdersError("Optional cash endpoint timed out")
+        return department == C
+
+    monkeypatch.setattr(shift_closed, "_request", request)
+    monkeypatch.setattr(shift_closed, "_cash_shift_closed", cash_shift)
+    monkeypatch.setattr(shift_closed, "monotonic", lambda: clock[0], raising=False)
+    result = shift_closed.read_closed_day(DAY, settings(), sources, cash_registers=registers)
+
+    assert {snapshot["source"]: snapshot.get("cashShiftClosed") for snapshot in result} == {
+        "a": None,
+        "b": False,
+        "c": True,
+        "d": None,
+    }
+    assert calls == [
+        ("auth", None),
+        ("v2/reports/olap/columns", "existing-session"),
+        ("v2/reports/olap", "existing-session"),
+        (A, "existing-session", 2.0),
+        (B, "existing-session", 2.0),
+        (C, "existing-session", 1.0),
+        ("logout", "existing-session"),
+    ]
 
 
 def test_redirects_are_rejected():

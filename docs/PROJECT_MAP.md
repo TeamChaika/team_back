@@ -17,7 +17,7 @@
 | Депозиты и права заведений | [API и доступ](CODEMAPS/api-access.md) | [app/web/deposits.py](../app/web/deposits.py) |
 | Помощник и история диалогов | [API и доступ](CODEMAPS/api-access.md) | [app/web/assistant.py](../app/web/assistant.py) |
 | Продажи, обзор, сегодняшние данные | [Аналитика](CODEMAPS/analytics.md) | [app/web/live_sales.py](../app/web/live_sales.py); складская история — [app/web/warehouse_sales.py](../app/web/warehouse_sales.py) |
-| Смена сейчас | [Контракт и включение](shift-now.md) | [app/web/shift_now.py](../app/web/shift_now.py) проверяет права `sales` и закрытие кассы «Терияки». [Хранилище](../app/web/shift_last_known.py) сохраняет последние агрегаты iikoFront |
+| Смена сейчас | [Контракт и включение](shift-now.md) | [app/web/shift_now.py](../app/web/shift_now.py) проверяет права `sales` и закрытие кассовых смен в доступных подразделениях. [Хранилище](../app/web/shift_last_known.py) сохраняет последние агрегаты iikoFront |
 | Telegram Mini App «Смена сейчас» | [Запуск и доступ](shift-now.md#telegram-mini-app) | [Команды бота](../app/documents/telegram_shift.py), [API сводки](../app/web/telegram_shift.py) |
 | Home Assistant: агрегаты отображаемого дня одного ресторана | [Контракт и включение](home-assistant-bridge.md) | [app/web/ha_bridge.py](../app/web/ha_bridge.py); до09:00вчера, с09:00сегодня; отдельный M2M GET |
 | Тепловая карта кухни | [Аналитика](CODEMAPS/analytics.md#тепловая-карта-кухни) | [app/web/kitchen_heatmap.py](../app/web/kitchen_heatmap.py), `GET /api/sales/kitchen/heatmap` |
