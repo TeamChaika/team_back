@@ -1,6 +1,7 @@
-"""Authorized, demand-driven shift snapshots; no order data is persisted to disk."""
+"""Authorized shift snapshots with a durable last-known aggregate for each till."""
 
 import logging
+import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -16,7 +17,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 
 from app.integrations.iiko.shift_closed import read_closed_day
-from app.integrations.iiko.shift_sources import SOURCES, read_snapshot, source_configuration
+from app.integrations.iiko.shift_sources import (
+    SOURCES,
+    SourceReadError,
+    read_snapshot,
+    source_configuration,
+)
 from app.sync_references import reference_lock
 from app.web.kitchen_heatmap import verify_primary
 from app.web.permissions import sections_for
@@ -27,6 +33,8 @@ LOG = logging.getLogger(__name__)
 MOSCOW = timezone(timedelta(hours=3), "MSK")
 INTERVAL = 15
 MAX_AGE = {"open": 300, "closed": 1200}
+TERIYAKI = "POS-TERIYAKI"
+CASH_SHIFT_STATUS_MAX_AGE = 60
 
 
 def closed_accounting_day(now=None):
@@ -60,7 +68,7 @@ def permitted_venues(settings, scope, policy=None):
     ]
 
 
-def fetch_closed(settings, day, sources):
+def fetch_closed(settings, day, sources, *, check_cash_shift=False):
     """Share the licensed-session lock with sync, live sales and indicators."""
     configuration = source_configuration(settings)
     departments = {configuration[source][1]: source for source in sources}
@@ -89,7 +97,33 @@ def fetch_closed(settings, day, sources):
                 raise ValueError("collector_logout_unconfirmed")
         except httpx.ConnectError:
             pass  # Standalone portal has no idle collector session.
+        register = None
+        if check_cash_shift and TERIYAKI in sources:
+            department = configuration[TERIYAKI][1]
+            try:
+                mappings = db.execute(
+                    "SELECT DISTINCT group_id, point_of_sale_id, cash_reg_number "
+                    "FROM chaika.cash_shifts WHERE source_id='primary' AND mapping_state='matched' "
+                    "AND department_id=%s AND open_date >= %s LIMIT 2",
+                    (department, day - timedelta(days=7)),
+                ).fetchall()
+                if len(mappings) == 1 and None not in mappings[0]:
+                    register = (department, *mappings[0])
+            except psycopg.Error:
+                LOG.warning("shift_now_cash_register_mapping_unavailable")
+        if register is not None:
+            return read_closed_day(day, settings, departments, cash_register=register)
         return read_closed_day(day, settings, departments)
+
+
+def open_aggregate(snapshot):
+    totals = [order.get("total") for order in snapshot["orders"]]
+    total = None
+    if all(type(value) in (int, float) and abs(value) <= 2**53 - 1 for value in totals):
+        combined = math.fsum(totals)
+        if abs(combined) <= 2**53 - 1:
+            total = combined
+    return {"asOf": snapshot["asOf"], "count": len(totals), "total": total}
 
 
 class ShiftNow:
@@ -100,13 +134,15 @@ class ShiftNow:
         policy_reader=None,
         read_open=None,
         read_closed=None,
+        last_known_store=None,
         clock=monotonic,
         now=None,
     ):
         self.settings = settings
         self.policy_reader = policy_reader or SyncPolicy
         self.read_open = read_open or partial(read_snapshot, settings=settings)
-        self.read_closed = read_closed or partial(fetch_closed, settings)
+        self.read_closed = read_closed or self._read_closed
+        self.last_known_store = last_known_store
         self.clock = clock
         self.now = now or (lambda: datetime.now(UTC))
         self.lock = Lock()
@@ -147,6 +183,8 @@ class ShiftNow:
                 self.entries = {
                     key: entry for key, entry in self.entries.items() if key[0] == "open"
                 }
+                for entry in self.entries.values():
+                    entry.pop("cashClosedAt", None)
             now = self.clock()
             for source in sources:
                 entry = self._entry("open", source)
@@ -184,11 +222,27 @@ class ShiftNow:
         entry["next"] = self.clock() + INTERVAL
         entry["state"]["lastAttemptAt"] = self.now().isoformat()
 
+    @staticmethod
+    def _confirmed_closed(entry, now):
+        checked = entry.get("cashClosedAt")
+        return (
+            entry.get("sourceUnavailable", False)
+            and checked is not None
+            and now - checked <= CASH_SHIFT_STATUS_MAX_AGE
+        )
+
     def _payload(self, mode, sources, now):
         snapshots, states = [], {}
         for source in sources:
             entry = self._entry(mode, source)
             state = entry["state"].copy()
+            if mode == "open" and self._confirmed_closed(entry, now):
+                state.update(state="cash_shift_closed", expired=False)
+                state.pop("detail", None)
+                entry.pop("snapshot", None)
+                entry["success"] = None
+                states[source] = deepcopy(state)
+                continue
             expired = entry["success"] is not None and now - entry["success"] > MAX_AGE[mode]
             state["expired"] = expired
             if expired:
@@ -196,11 +250,36 @@ class ShiftNow:
                 entry.pop("snapshot", None)
             elif "snapshot" in entry:
                 snapshots.append(deepcopy(entry["snapshot"]))
-            states[source] = state
+            states[source] = deepcopy(state)
         return {"snapshots": snapshots, "sources": states}
+
+    def _read_closed(self, day, sources):
+        check = False
+        if TERIYAKI in sources:
+            with self.lock:
+                entry = self._entry("open", TERIYAKI)
+                check = entry["state"]["state"] == "waiting" or entry.get(
+                    "sourceUnavailable", False
+                )
+        return fetch_closed(self.settings, day, sources, check_cash_shift=check)
+
+    def _last_known(self, source, department, snapshot):
+        aggregate = open_aggregate(snapshot) if snapshot is not None else None
+        if self.last_known_store is None or department is None:
+            return aggregate
+        try:
+            if aggregate is not None:
+                self.last_known_store.save(source, department, aggregate)
+            else:
+                return self.last_known_store.read(source, department)
+        except Exception:
+            LOG.warning("shift_now_last_known_store_unavailable")
+        return aggregate
 
     def _refresh(self, mode, sources, day):
         snapshots = None
+        department = None
+        source_unavailable = False
         try:
             # Re-check policy when queued work begins; grants are checked by the route.
             policy = self.policy_reader()
@@ -209,6 +288,8 @@ class ShiftNow:
             policy.require(ids)
             if {str(value) for value in ids} & policy.archived_departments:
                 raise ValueError("archived_shift_venue")
+            if mode == "open":
+                department = ids[0]
             snapshots = (
                 [self.read_open(sources[0])] if mode == "open" else self.read_closed(day, sources)
             )
@@ -231,10 +312,17 @@ class ShiftNow:
                 )
             ):
                 raise ValueError("invalid_shift_snapshot")
-        except Exception:
+        except Exception as error:
             # Never expose exception strings, URLs, credentials, response bodies or orders.
             snapshots = None
-            LOG.warning("shift_now_%s_refresh_failed", mode)
+            source_unavailable = (
+                mode == "open" and isinstance(error, SourceReadError) and error.retryable
+            )
+        last_known = (
+            self._last_known(sources[0], department, snapshots[0] if snapshots else None)
+            if mode == "open"
+            else None
+        )
         with self.lock:
             if mode == "open":
                 self.open_running.difference_update(sources)
@@ -246,7 +334,20 @@ class ShiftNow:
                 return
             for source in sources:
                 entry = self._entry(mode, source)
+                if mode == "open":
+                    entry["sourceUnavailable"] = source_unavailable
+                    if last_known is not None and (snapshots or "lastKnown" not in entry["state"]):
+                        entry["state"]["lastKnown"] = last_known
+                    if source == TERIYAKI:
+                        if snapshots is None:
+                            # Keep the Teriyaki amount only as history while checking closure.
+                            entry.pop("snapshot", None)
+                            entry["success"] = None
+                        else:
+                            entry.pop("cashClosedAt", None)
                 if snapshots is None:
+                    if not self._confirmed_closed(entry, self.clock()):
+                        LOG.warning("shift_now_%s_refresh_failed", mode)
                     entry["failures"] += 1
                     entry["next"] = self.clock() + min(
                         60, INTERVAL * 2 ** min(entry["failures"] - 1, 2)
@@ -256,6 +357,22 @@ class ShiftNow:
                     )
                 else:
                     snapshot = next(item for item in snapshots if item["source"] == source)
+                    if mode == "closed" and source == TERIYAKI:
+                        cashier_closed = snapshot.get("cashShiftClosed")
+                        if "cashShiftClosed" in snapshot:
+                            snapshot = {
+                                key: value
+                                for key, value in snapshot.items()
+                                if key != "cashShiftClosed"
+                            }
+                        open_entry = self._entry("open", source)
+                        if cashier_closed is True and (
+                            open_entry["state"]["state"] == "waiting"
+                            or open_entry.get("sourceUnavailable", False)
+                        ):
+                            open_entry["cashClosedAt"] = self.clock()
+                        elif cashier_closed is False:
+                            open_entry.pop("cashClosedAt", None)
                     entry.update(
                         snapshot=deepcopy(snapshot),
                         success=self.clock(),

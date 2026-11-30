@@ -2,12 +2,13 @@
 
 import json
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from test_iiko_cash_shifts import shift as cashier_shift
 
 from app.core.config import Settings
 from app.integrations.iiko import shift_closed, shift_sources
@@ -15,6 +16,59 @@ from app.integrations.iiko import shift_closed, shift_sources
 DAY = date(2026, 1, 2)
 A, B, C, D, E = (UUID(int=value) for value in (101, 102, 103, 104, 105))
 DEPARTMENTS = {A: "Italiaof2", B: "POS5"}
+
+
+@pytest.mark.parametrize(
+    "condition, expected",
+    [
+        ("confirmed", True),
+        ("open", False),
+        ("empty", None),
+        ("different_register", None),
+        ("previous_day", None),
+        ("future", None),
+    ],
+)
+def test_cash_shift_status_reuses_verified_server_session_and_exact_register(
+    monkeypatch, condition, expected
+):
+    row = cashier_shift(
+        pointOfSale=str(D), openDate="2026-01-02T09:00:00", closeDate="2026-01-02T22:00:00"
+    )
+    if condition == "open":
+        row["closeDate"] = None
+    elif condition == "different_register":
+        row["cashRegNumber"] = 2
+    elif condition == "previous_day":
+        row.update(openDate="2026-01-01T10:00:00", closeDate="2026-01-01T22:00:00")
+    elif condition == "future":
+        row["closeDate"] = "2026-01-02T23:59:00"
+
+    def request(_client, _base, endpoint, _label, *, params, token, timeout, limit):
+        assert endpoint == "v2/cashshifts/list" and token == "existing-session"
+        assert params == {
+            "openDateFrom": "2025-12-31",
+            "openDateTo": "2026-01-02",
+            "status": "ANY",
+            "revisionFrom": "-1",
+            "departmentId": str(A),
+            "groupId": str(B),
+        }
+        assert timeout == 5 and 0 < limit <= 512 * 1024
+        return json.dumps([] if condition == "empty" else [row]).encode()
+
+    monkeypatch.setattr(shift_closed, "_request", request)
+    assert (
+        shift_closed._cash_shift_closed(
+            None,
+            "https://iiko.example.invalid/resto/api",
+            "existing-session",
+            DAY,
+            (A, B, D, 1),
+            now=datetime(2026, 1, 2, 22, 30),
+        )
+        is expected
+    )
 
 
 def settings(**overrides):

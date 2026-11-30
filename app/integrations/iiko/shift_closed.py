@@ -4,7 +4,7 @@ import hashlib
 import json
 import math
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
@@ -13,6 +13,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from uuid import UUID
 
 from app.integrations.iiko.shift_sources import NoRedirect, nonempty_text, table_number
+from app.schemas.iiko_cash_shifts import CashShift
 
 DAY_FIELD = "OpenDate.Typed"
 DEPARTMENT_FIELD = "Department.Id"
@@ -39,7 +40,9 @@ class ClosedOrdersError(RuntimeError):
     """A reporting failure safe to send to the local page."""
 
 
-def read_closed_day(day: date, settings, departments: dict[UUID, str]) -> list[dict]:
+def read_closed_day(
+    day: date, settings, departments: dict[UUID, str], *, cash_register=None
+) -> list[dict]:
     if type(day) is not date or day == date.max:
         raise ClosedOrdersError("Укажите учётный день iiko в формате ГГГГ-ММ-ДД.")
     if not departments:
@@ -175,6 +178,17 @@ def read_closed_day(day: date, settings, departments: dict[UUID, str]) -> list[d
             except ClosedOrdersError:
                 # The dimensions may be unavailable even when the orders are complete.
                 pass
+        if cash_register is not None:
+            try:
+                closed = _cash_shift_closed(client, base, token, day, cash_register)
+            except (ClosedOrdersError, ValueError):
+                pass  # The cash register status is independent of the order report.
+            else:
+                if closed is not None:
+                    source = departments[cash_register[0]]
+                    for snapshot in snapshots:
+                        if snapshot["source"] == source:
+                            snapshot["cashShiftClosed"] = closed
     finally:
         try:
             confirmed = _request(
@@ -190,6 +204,49 @@ def read_closed_day(day: date, settings, departments: dict[UUID, str]) -> list[d
                 raise
 
     return snapshots
+
+
+def _cash_shift_closed(client, base, token, day, register, *, now=None):
+    department, group, point_of_sale, cash_number = register
+    now = now or datetime.now(timezone(timedelta(hours=3))).replace(tzinfo=None)
+    oldest = now.date() - timedelta(days=2)
+    rows = _read_json(
+        _request(
+            client,
+            base,
+            "v2/cashshifts/list",
+            "Кассовая смена iikoServer",
+            params={
+                "openDateFrom": str(oldest),
+                "openDateTo": str(now.date()),
+                "status": "ANY",
+                "revisionFrom": "-1",
+                "departmentId": str(department),
+                "groupId": str(group),
+            },
+            token=token,
+            timeout=5,
+            limit=512 * 1024,
+        )
+    )
+    if not isinstance(rows, list) or not rows:
+        return None
+    shifts = [CashShift.model_validate(row) for row in rows]
+    clock_limit = now + timedelta(seconds=30)
+    if len({shift.id for shift in shifts}) != len(shifts) or any(
+        shift.point_of_sale_id != point_of_sale
+        or shift.cash_reg_number != cash_number
+        or shift.open_date.date() < oldest
+        or shift.open_date > clock_limit
+        or shift.close_date is not None
+        and not shift.open_date <= shift.close_date <= clock_limit
+        for shift in shifts
+    ):
+        return None
+    if any(shift.close_date is None for shift in shifts):
+        return False
+    latest = max(shifts, key=lambda shift: (shift.open_date, shift.session_number))
+    return True if latest.close_date >= datetime.combine(day, time(8)) else None
 
 
 def _request(
