@@ -220,7 +220,7 @@ def test_revenue_requires_complete_closed_saved_month(api, field, value):
 def test_current_month_and_forbidden_venues_never_query_sales(api):
     state, client = api
     data = payload("revenue")
-    data["expense_date"] = date.today().isoformat()
+    data["expense_date"] = datetime.now(ZONE).date().isoformat()
     assert client.post(BASE + "/preview", json=data, headers=ORIGIN).status_code == 422
     data = payload("revenue", ids=(A, UUID(int=99)))
     assert client.post(BASE + "/preview", json=data, headers=ORIGIN).status_code == 403
@@ -270,7 +270,7 @@ def test_changed_preview_amounts_conflict_without_write(api):
 def test_pending_skips_sales_and_previews_and_list_has_own_route(api):
     state, client = api
     data = full_payload(method="pending")
-    data["expense_date"] = date.today().isoformat()
+    data["expense_date"] = datetime.now(ZONE).date().isoformat()
     result = client.post(BASE, json=data, headers=ORIGIN)
     assert result.status_code == 200, result.text
     assert result.json()["parts"] == [{"department_id": str(A)}, {"department_id": str(B)}]
