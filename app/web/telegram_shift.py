@@ -189,14 +189,24 @@ def overview(payload, *, now=None):
     return {"day": day, "intervalMs": INTERVAL * 1000, "venues": venues}
 
 
-def authorized_shift(native, repo, shifts, telegram_id, *, expected=None):
+def authorized_shift(native, repo, shifts, telegram_id, *, access, expected=None):
     identity = credentials.binding(native, telegram_id)
-    if expected is not None and any(expected[key] != identity[key] for key in identity):
+    profile_id = identity["portal"]
+    if access is not None and telegram_id == access.telegram_id:
+        if profile_id != str(access.linked_profile_id):
+            raise HTTPException(403, credentials.UNBOUND)
+        profile_id = str(access.sales_profile_id)
+    if expected is not None and (
+        any(expected[key] != identity[key] for key in identity)
+        or expected.get("scope", expected["portal"]) != profile_id
+    ):
         credentials.reject()
-    scope = repo.scope(UUID(identity["portal"]))
+    scope = repo.scope(UUID(profile_id))
     require_personal_password(scope.user)
     require_section(scope.user, "sales")
     require_department_report(scope)
+    if profile_id != identity["portal"]:
+        identity["scope"] = profile_id
     return identity, overview(shifts.get(scope))
 
 
@@ -233,7 +243,12 @@ def create_telegram_shift_router(repo, web, shifts):
         user_attempts.check(telegram_id)
         global_attempts.check("all")
         identity, shift = await run_in_threadpool(
-            authorized_shift, service, repo, shifts, telegram_id
+            authorized_shift,
+            service,
+            repo,
+            shifts,
+            telegram_id,
+            access=web.shift_now_telegram_access,
         )
         return JSONResponse(
             {"session": credentials.issue_session(identity, auth_date, token), "shift": shift},
@@ -247,7 +262,13 @@ def create_telegram_shift_router(repo, web, shifts):
         claims = credentials.validate_session(raw, service.settings.bot_token.get_secret_value())
         polls.check(claims["tg"])
         _, shift = await run_in_threadpool(
-            authorized_shift, service, repo, shifts, claims["tg"], expected=claims
+            authorized_shift,
+            service,
+            repo,
+            shifts,
+            claims["tg"],
+            access=web.shift_now_telegram_access,
+            expected=claims,
         )
         return JSONResponse(shift, headers={"Cache-Control": "no-store"})
 
