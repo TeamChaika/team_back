@@ -17,13 +17,14 @@ from urllib.request import (
 )
 from uuid import UUID
 
-SOURCES = ("Italiaof2", "POS5", "POS-W10", "POS-TERIYAKI")
+SOURCES = ("Italiaof2", "POS5", "POS-W10", "POS-TERIYAKI", "POS-PANORAMA")
 # Setting, request header, and whether missing credentials hide the configured source.
 # POS5 retains its existing visible error when its secret is absent.
 TUNNEL_AUTH = {
     "POS5": ("pos5_tunnel_secret", "X-Chaika-Pos5-Key", False),
     "POS-W10": ("pos_w10_tunnel_secret", "X-Chaika-Pos-W10-Key", True),
     "POS-TERIYAKI": ("pos_teriyaki_tunnel_secret", "X-Chaika-Pos-Teriyaki-Key", True),
+    "POS-PANORAMA": ("pos_panorama_tunnel_secret", "X-Chaika-Pos-Panorama-Key", True),
 }
 IIKO_MODULE_ID = 2050
 PAGE_SIZE = 50
