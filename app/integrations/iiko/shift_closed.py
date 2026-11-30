@@ -7,6 +7,7 @@ import re
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from http.client import HTTPException
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
@@ -32,6 +33,9 @@ ORDER_DIMENSIONS = {
     "waiter": ("OrderWaiter.Name", {"официант заказа", "order waiter", "order waiter name"}),
 }
 MAX_REPORT_ROWS = 20_000
+CASH_SHIFT_LOOKBACK_DAYS = 6
+CASH_SHIFT_BUDGET_SECONDS = 5
+CASH_SHIFT_REQUEST_TIMEOUT_SECONDS = 2
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~+/=-]{1,512}")
 DATETIME_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}.*")
 
@@ -41,7 +45,11 @@ class ClosedOrdersError(RuntimeError):
 
 
 def read_closed_day(
-    day: date, settings, departments: dict[UUID, str], *, cash_register=None
+    day: date,
+    settings,
+    departments: dict[UUID, str],
+    *,
+    cash_registers: dict[UUID, tuple[UUID, frozenset[tuple[UUID, int]]]] | None = None,
 ) -> list[dict]:
     if type(day) is not date or day == date.max:
         raise ClosedOrdersError("Укажите учётный день iiko в формате ГГГГ-ММ-ДД.")
@@ -178,17 +186,24 @@ def read_closed_day(
             except ClosedOrdersError:
                 # The dimensions may be unavailable even when the orders are complete.
                 pass
-        if cash_register is not None:
-            try:
-                closed = _cash_shift_closed(client, base, token, day, cash_register)
-            except (ClosedOrdersError, ValueError):
-                pass  # The cash register status is independent of the order report.
-            else:
+        if cash_registers:
+            deadline = monotonic() + CASH_SHIFT_BUDGET_SECONDS
+            by_source = {snapshot["source"]: snapshot for snapshot in snapshots}
+            for department, (group, registers) in cash_registers.items():
+                source = departments.get(department)
+                if source is None or not registers:
+                    continue
+                timeout = min(CASH_SHIFT_REQUEST_TIMEOUT_SECONDS, deadline - monotonic())
+                if timeout <= 0:
+                    break
+                try:
+                    closed = _cash_shift_closed(
+                        client, base, token, day, department, group, registers, timeout=timeout
+                    )
+                except (ClosedOrdersError, ValueError):
+                    continue  # This outlet's status is independent of the report and other outlets.
                 if closed is not None:
-                    source = departments[cash_register[0]]
-                    for snapshot in snapshots:
-                        if snapshot["source"] == source:
-                            snapshot["cashShiftClosed"] = closed
+                    by_source[source]["cashShiftClosed"] = closed
     finally:
         try:
             confirmed = _request(
@@ -206,10 +221,12 @@ def read_closed_day(
     return snapshots
 
 
-def _cash_shift_closed(client, base, token, day, register, *, now=None):
-    department, group, point_of_sale, cash_number = register
+def _cash_shift_closed(
+    client, base, token, day, department, group, registers, *, now=None, timeout=5
+):
     now = now or datetime.now(timezone(timedelta(hours=3))).replace(tzinfo=None)
-    oldest = now.date() - timedelta(days=2)
+    today = now.date()
+    oldest = today - timedelta(days=CASH_SHIFT_LOOKBACK_DAYS)
     rows = _read_json(
         _request(
             client,
@@ -218,14 +235,14 @@ def _cash_shift_closed(client, base, token, day, register, *, now=None):
             "Кассовая смена iikoServer",
             params={
                 "openDateFrom": str(oldest),
-                "openDateTo": str(now.date()),
+                "openDateTo": str(today),
                 "status": "ANY",
                 "revisionFrom": "-1",
                 "departmentId": str(department),
                 "groupId": str(group),
             },
             token=token,
-            timeout=5,
+            timeout=timeout,
             limit=512 * 1024,
         )
     )
@@ -234,19 +251,25 @@ def _cash_shift_closed(client, base, token, day, register, *, now=None):
     shifts = [CashShift.model_validate(row) for row in rows]
     clock_limit = now + timedelta(seconds=30)
     if len({shift.id for shift in shifts}) != len(shifts) or any(
-        shift.point_of_sale_id != point_of_sale
-        or shift.cash_reg_number != cash_number
-        or shift.open_date.date() < oldest
+        not oldest <= shift.open_date.date() <= today
         or shift.open_date > clock_limit
-        or shift.close_date is not None
-        and not shift.open_date <= shift.close_date <= clock_limit
+        or (shift.close_date is not None and not shift.open_date <= shift.close_date <= clock_limit)
         for shift in shifts
     ):
         return None
-    if any(shift.close_date is None for shift in shifts):
+    if any(
+        shift.close_date is None and (shift.point_of_sale_id, shift.cash_reg_number) in registers
+        for shift in shifts
+    ):
         return False
-    latest = max(shifts, key=lambda shift: (shift.open_date, shift.session_number))
-    return True if latest.close_date >= datetime.combine(day, time(8)) else None
+    if {(shift.point_of_sale_id, shift.cash_reg_number) for shift in shifts} != registers:
+        return None
+    boundary = datetime.combine(day, time(8))
+    return (
+        True
+        if any(shift.close_date is not None and shift.close_date >= boundary for shift in shifts)
+        else None
+    )
 
 
 def _request(

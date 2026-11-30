@@ -326,10 +326,13 @@ def test_outage_backoff_expiry_sanitization_and_recovery(settings, caplog):
         service.close()
 
 
-def test_confirmed_cash_shift_closed_survives_without_live_orders_and_recovers(settings):
+@pytest.mark.parametrize("source, department", [("Italiaof2", A), ("POS-TERIYAKI", D)])
+def test_confirmed_cash_shift_closed_survives_without_live_orders_and_recovers(
+    settings, source, department
+):
     repo = Repository()
-    repo.grants = (D,)
-    scope = repo.scope(USER, D)
+    repo.grants = (department,)
+    scope = repo.scope(USER, department)
     settings = settings.model_copy(
         update={
             "shift_now_pos_teriyaki_url": "https://till-d.example.invalid/api",
@@ -377,8 +380,8 @@ def test_confirmed_cash_shift_closed_survives_without_live_orders_and_recovers(s
         wait_for_workers(first)
         outage = first.get(scope)
         assert outage["snapshots"] == []
-        assert outage["sources"]["POS-TERIYAKI"]["state"] == "error"
-        assert outage["sources"]["POS-TERIYAKI"]["lastKnown"]["total"] == 10
+        assert outage["sources"][source]["state"] == "error"
+        assert outage["sources"][source]["lastKnown"]["total"] == 10
     finally:
         first.close()
 
@@ -388,18 +391,18 @@ def test_confirmed_cash_shift_closed_survives_without_live_orders_and_recovers(s
         service.get(scope)
         wait_for_workers(service)
         report = service.get(scope)
-        status = report["sources"]["POS-TERIYAKI"]
+        status = report["sources"][source]
         assert status["state"] == "cash_shift_closed" and "detail" not in status
         assert status["lastKnown"] == {"asOf": "2026-01-02T12:00:00+03:00", "count": 1, "total": 10}
         assert report["snapshots"] == []
-        assert "lastKnown" not in report["closedDay"]["sources"]["POS-TERIYAKI"]
+        assert "lastKnown" not in report["closedDay"]["sources"][source]
         assert "cashShiftClosed" not in report["closedDay"]["snapshots"][0]
 
         open_state[0] = "unavailable"
         clock[0] += 61
         service.get(scope)
         wait_for_workers(service)
-        status = service.get(scope)["sources"]["POS-TERIYAKI"]
+        status = service.get(scope)["sources"][source]
         assert status["state"] == "error" and status["lastKnown"]["total"] == 10
 
         open_state[0] = "available"
@@ -407,7 +410,7 @@ def test_confirmed_cash_shift_closed_survives_without_live_orders_and_recovers(s
         service.get(scope)
         wait_for_workers(service)
         report = service.get(scope)
-        assert report["sources"]["POS-TERIYAKI"]["state"] == "ok"
+        assert report["sources"][source]["state"] == "ok"
         assert report["snapshots"][0]["orders"]
     finally:
         service.close()
@@ -601,3 +604,64 @@ def test_closed_fetch_uses_shared_lock_policy_source_check_and_idle_logout(setti
     with pytest.raises(HTTPException):
         shift_now.fetch_closed(settings, DAY, ("POS5",))
     assert "read" not in calls and "idle_logout" not in calls
+
+
+def test_closed_fetch_scopes_register_checks_and_skips_ambiguous_groups(settings, monkeypatch):
+    seen = []
+
+    def execute(query, params):
+        assert "department_id=ANY(%s)" in query
+        assert set(params[0]) == {A, B}
+        return SimpleNamespace(
+            fetchall=lambda: [(A, C, D, 1), (A, C, E, 2), (B, C, D, 3), (B, E, D, 4)]
+        )
+
+    @contextmanager
+    def connect(*args, **kwargs):
+        yield SimpleNamespace(execute=execute)
+
+    @contextmanager
+    def lock(_db):
+        yield
+
+    def read(day, config, departments, *, cash_registers):
+        assert day == DAY and config is settings
+        assert departments == {A: "Italiaof2", B: "POS5"}
+        seen.append(cash_registers)
+        return [snapshot(source, day) for source in departments.values()]
+
+    monkeypatch.setattr(shift_now.psycopg, "connect", connect)
+    monkeypatch.setattr(shift_now, "reference_lock", lock)
+    monkeypatch.setattr(shift_now, "verify_primary", lambda *_: None)
+    monkeypatch.setattr(shift_now, "read_policy", lambda _: SyncPolicy())
+    monkeypatch.setattr(
+        shift_now.httpx,
+        "post",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            raise_for_status=lambda: None, json=lambda: {"state": "logged_out"}
+        ),
+    )
+    monkeypatch.setattr(shift_now, "read_closed_day", read)
+    assert shift_now.fetch_closed(
+        settings,
+        DAY,
+        ("Italiaof2", "POS5"),
+        cash_shift_sources=("Italiaof2", "POS5", "POS-W10"),
+    )
+    assert seen == [{A: (C, frozenset({(D, 1), (E, 2)}))}]
+
+
+def test_cash_check_only_for_waiting_or_retryable_open_sources(settings, monkeypatch):
+    seen = []
+
+    def fetch(_settings, _day, sources, *, cash_shift_sources):
+        seen.append((sources, cash_shift_sources))
+
+    monkeypatch.setattr(shift_now, "fetch_closed", fetch)
+    service = ShiftNow(settings)
+    service._entry("open", "Italiaof2")["state"]["state"] = "ok"
+    service._entry("open", "POS-W10").update(state={"state": "error"}, sourceUnavailable=True)
+    service._entry("open", "POS-TERIYAKI")["state"]["state"] = "error"
+    sources = ("Italiaof2", "POS5", "POS-W10", "POS-TERIYAKI")
+    service._read_closed(DAY, sources)
+    assert seen == [(sources, ("POS5", "POS-W10"))]
