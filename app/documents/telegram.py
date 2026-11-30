@@ -196,7 +196,10 @@ def deliver_notification(service, bot):
 
 def handle_update(service, bot, update):
     from app.documents.password_recovery import handle_update as recovery_update
+    from app.documents.telegram_shift import handle_update as shift_update
 
+    if shift_update(service, bot, update):
+        return
     if recovery_update(service, bot, update):
         return
     callback = update.get("callback_query")
