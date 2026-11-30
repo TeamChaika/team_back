@@ -13,7 +13,7 @@ from app.core.config import Settings
 from app.integrations.iiko import shift_closed, shift_sources
 
 DAY = date(2026, 1, 2)
-A, B = UUID(int=101), UUID(int=102)
+A, B, C = UUID(int=101), UUID(int=102), UUID(int=103)
 DEPARTMENTS = {A: "Italiaof2", B: "POS5"}
 
 
@@ -64,9 +64,67 @@ def test_duplicate_department_mapping_closes_all_sources():
 
 def test_blank_department_is_unconfigured():
     assert settings(shift_now_italiaof2_department_id="").shift_now_italiaof2_department_id is None
+    assert settings(shift_now_pos_w10_department_id="").shift_now_pos_w10_department_id is None
 
 
-def test_open_transport_keeps_secret_in_header_and_logs_out(monkeypatch):
+def pos_w10_settings(**overrides):
+    return settings(
+        **{
+            "shift_now_pos_w10_url": "https://till-c.example.invalid/api",
+            "shift_now_pos_w10_department_id": C,
+            "pos_w10_tunnel_secret": "synthetic-third-tunnel-secret",
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.parametrize("secret", ["", None])
+def test_pos_w10_without_secret_is_absent_and_cannot_poll(monkeypatch, secret):
+    values = {"pos_w10_tunnel_secret": secret} if secret is not None else {}
+    config = settings(
+        shift_now_pos_w10_url="https://till-c.example.invalid/api",
+        shift_now_pos_w10_department_id=C,
+        **values,
+    )
+    monkeypatch.setattr(shift_sources, "build_opener", lambda *_: pytest.fail("Unprotected till"))
+    assert set(shift_sources.source_configuration(config)) == {"Italiaof2", "POS5"}
+    with pytest.raises(shift_sources.SourceReadError):
+        shift_sources.read_snapshot("POS-W10", config)
+
+
+def test_pos_w10_uses_existing_url_and_collision_rules():
+    assert set(shift_sources.source_configuration(pos_w10_settings())) == {
+        "Italiaof2",
+        "POS5",
+        "POS-W10",
+    }
+    assert (
+        shift_sources.source_configuration(pos_w10_settings(shift_now_pos_w10_department_id=A))
+        == {}
+    )
+    assert (
+        shift_sources.source_configuration(
+            pos_w10_settings(shift_now_pos_w10_url="https://till-a.example.invalid/api")
+        )
+        == {}
+    )
+    for url in ("http://till-c.example.invalid/api", "https://till-c.example.invalid/api?key=test"):
+        assert set(
+            shift_sources.source_configuration(pos_w10_settings(shift_now_pos_w10_url=url))
+        ) == {
+            "Italiaof2",
+            "POS5",
+        }
+
+
+@pytest.mark.parametrize(
+    "source,header,secret",
+    [
+        ("POS5", "X-chaika-pos5-key", "synthetic-tunnel-secret"),
+        ("POS-W10", "X-chaika-pos-w10-key", "synthetic-third-tunnel-secret"),
+    ],
+)
+def test_open_transport_keeps_secret_in_header_and_logs_out(monkeypatch, source, header, secret):
     requests = []
     token = str(UUID(int=999))
 
@@ -86,11 +144,13 @@ def test_open_transport_keeps_secret_in_header_and_logs_out(monkeypatch):
             yield SimpleNamespace(read=lambda *_: body.encode())
 
     monkeypatch.setattr(shift_sources, "build_opener", lambda *_: Opener())
-    result = shift_sources.read_snapshot("POS5", settings())
+    result = shift_sources.read_snapshot(source, pos_w10_settings())
     assert result["complete"] is True
     assert len(result["orders"]) == 1
     assert len(requests) == 3
-    assert all(req.get_header("X-chaika-pos5-key") == "synthetic-tunnel-secret" for req in requests)
+    assert all(req.get_header(header) == secret for req in requests)
+    other_header = "X-chaika-pos-w10-key" if source == "POS5" else "X-chaika-pos5-key"
+    assert all(req.get_header(other_header) is None for req in requests)
     assert all("secret" not in req.full_url for req in requests)
     assert requests[-1].get_header("Cookie") == f"key={token}"
 

@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     shift_now_pos5_url: str = ""
     shift_now_pos5_department_id: UUID | None = None
     pos5_tunnel_secret: SecretStr = SecretStr("")
+    shift_now_pos_w10_url: str = ""
+    shift_now_pos_w10_department_id: UUID | None = None
+    pos_w10_tunnel_secret: SecretStr = SecretStr("")
     live_sales_cache_seconds: int = Field(default=300, ge=300, le=600)
     iiko_timeout_seconds: float = Field(default=15, gt=0, le=120)
     iiko_products_timeout_seconds: float = Field(default=180, gt=0, le=180)
@@ -99,7 +102,10 @@ class Settings(BaseSettings):
     )
 
     @field_validator(
-        "shift_now_italiaof2_department_id", "shift_now_pos5_department_id", mode="before"
+        "shift_now_italiaof2_department_id",
+        "shift_now_pos5_department_id",
+        "shift_now_pos_w10_department_id",
+        mode="before",
     )
     @classmethod
     def empty_shift_department_is_unconfigured(cls, value: object) -> object:

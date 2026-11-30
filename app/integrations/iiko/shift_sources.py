@@ -17,7 +17,7 @@ from urllib.request import (
 )
 from uuid import UUID
 
-SOURCES = ("Italiaof2", "POS5")
+SOURCES = ("Italiaof2", "POS5", "POS-W10")
 IIKO_MODULE_ID = 2050
 PAGE_SIZE = 50
 MAX_PAGES = 20
@@ -47,7 +47,9 @@ def source_configuration(settings):
     """Fail closed on incomplete, duplicate or unsafe primary-only outlet settings."""
     result = {}
     for source in SOURCES:
-        prefix = f"shift_now_{source.lower()}"
+        if source == "POS-W10" and not settings.pos_w10_tunnel_secret.get_secret_value():
+            continue
+        prefix = f"shift_now_{source.lower().replace('-', '_')}"
         base = getattr(settings, prefix + "_url", "")
         department = getattr(settings, prefix + "_department_id", None)
         try:
@@ -81,11 +83,14 @@ def read_snapshot(source: str, settings) -> dict:
         raise SourceReadError(source, "настройка", "неизвестная касса")
 
     base_headers = {"Accept": "application/json"}
-    if source == "POS5":
-        secret = settings.pos5_tunnel_secret.get_secret_value()
+    if source in {"POS5", "POS-W10"}:
+        secret = (
+            settings.pos5_tunnel_secret if source == "POS5" else settings.pos_w10_tunnel_secret
+        ).get_secret_value()
         if not secret:
             raise SourceReadError(source, "настройка", "ключ доступа не задан")
-        base_headers["X-Chaika-Pos5-Key"] = secret
+        header = "X-Chaika-Pos5-Key" if source == "POS5" else "X-Chaika-Pos-W10-Key"
+        base_headers[header] = secret
 
     cookies = CookieJar()
     client = build_opener(ProxyHandler({}), NoRedirect, HTTPCookieProcessor(cookies))

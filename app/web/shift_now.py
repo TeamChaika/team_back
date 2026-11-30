@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 
 from app.integrations.iiko.shift_closed import read_closed_day
-from app.integrations.iiko.shift_sources import read_snapshot, source_configuration
+from app.integrations.iiko.shift_sources import SOURCES, read_snapshot, source_configuration
 from app.sync_references import reference_lock
 from app.web.kitchen_heatmap import verify_primary
 from app.web.permissions import sections_for
@@ -138,7 +138,9 @@ class ShiftNow:
             if self.stopped:
                 raise HTTPException(503, "Обновление смены временно недоступно.")
             if self.executor is None:
-                self.executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="shift-now")
+                self.executor = ThreadPoolExecutor(
+                    max_workers=len(SOURCES) + 1, thread_name_prefix="shift-now"
+                )
             day = closed_accounting_day(self.now())
             if self.day != day:
                 self.day = day
