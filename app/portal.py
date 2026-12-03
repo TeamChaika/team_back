@@ -743,11 +743,24 @@ def create_portal(
         product_id: UUID | None = None,
         sort: Literal["amount", "sum"] = "sum",
         direction: Literal["asc", "desc"] = "desc",
+        view: Literal["folders"] | None = None,
+        folder: str | None = None,
     ):
         if bool(start) != bool(end):
             raise HTTPException(422, "Укажите обе даты.")
         if start:
             check_period(start, end)
+        if view is not None or folder is not None:
+            if resource != "charts" or (view and folder is not None):
+                raise HTTPException(422, "Фильтр папок доступен только для технологических карт.")
+            if folder is not None and folder != "ungrouped":
+                try:
+                    folder = UUID(folder)
+                except ValueError as exc:
+                    raise HTTPException(422, "Неверная папка технологических карт.") from exc
+            return repo.resources(
+                scope, resource, start, end, q, offset, status=status, view=view, folder=folder
+            )
         if resource == "balances":
             return repo.balances(scope, q, offset, store_id, product_id, sort, direction)
         if resource == "events":
