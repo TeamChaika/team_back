@@ -40,6 +40,37 @@ def serial(value):
     return json.loads(json.dumps(value, default=str, ensure_ascii=False))
 
 
+def chart_group_parents(groups):
+    """Normalize orphan links and break cycles at their smallest UUID."""
+    parents = {row["id"]: row["parent_id"] for row in groups}
+    parents = {key: parent if parent in parents else None for key, parent in parents.items()}
+    done = set()
+    for start in parents:
+        path, positions = [], {}
+        node = start
+        while node is not None and node not in positions and node not in done:
+            positions[node] = len(path)
+            path.append(node)
+            node = parents[node]
+        if node in positions:
+            cycle = path[positions[node] :]
+            parents[min(cycle, key=str)] = None
+        done.update(path)
+    return parents
+
+
+def chart_group_descendants(parents, root):
+    children = {}
+    for node, parent in parents.items():
+        children.setdefault(parent, []).append(node)
+    result, pending = [], [root]
+    while pending:
+        node = pending.pop()
+        result.append(node)
+        pending.extend(children.get(node, ()))
+    return result
+
+
 @dataclass(frozen=True)
 class Scope:
     user: dict
@@ -774,21 +805,24 @@ class Repository:
         elif resource == "charts":
             base = (
                 "chaika.assembly_charts t LEFT JOIN chaika.products p ON "
-                "p.source_id=t.source_id AND p.id=t.product_id"
+                "p.source_id=t.source_id AND p.id=t.product_id "
+                "LEFT JOIN chaika.product_groups g ON g.source_id=t.source_id AND g.id=p.group_id"
             )
             fields = (
                 "t.id,t.source_id,COALESCE(p.name,t.product_id::text) AS title,"
-                "t.product_id,t.date_from,t.date_to,t.assembled_amount AS amount,"
+                "t.product_id,p.num,g.id AS group_id,t.date_from,t.date_to,"
+                "t.assembled_amount AS amount,"
                 "t.last_seen_at"
             )
             columns = [
                 ("title", "Блюдо / полуфабрикат"),
+                ("num", "Артикул"),
                 ("date_from", "Действует с"),
                 ("date_to", "Действует до"),
                 ("amount", "Выход"),
             ]
             day = None
-            search = "concat_ws(' ',p.name,t.product_id)"
+            search = "concat_ws(' ',p.name,p.num,p.code,t.product_id::text)"
         elif resource == "cash-shifts":
             base = (
                 "chaika.cash_shifts t LEFT JOIN chaika.corporate_nodes n ON "
@@ -861,14 +895,65 @@ class Repository:
         )
 
     def resources(
-        self, scope, resource, start=None, end=None, q="", offset=0, item_id=None, status=None
+        self,
+        scope,
+        resource,
+        start=None,
+        end=None,
+        q="",
+        offset=0,
+        item_id=None,
+        status=None,
+        *,
+        view=None,
+        folder=None,
     ):
         spec = self.resource_query(scope, resource)
+        if status and resource not in {"invoices", "outgoing", "writeoffs", "transfers"}:
+            raise HTTPException(422, "Фильтр статуса доступен для документов.")
+        if view == "folders" and resource == "charts":
+            with self.connection(repeatable=True) as db:
+                groups = db.execute(
+                    "SELECT id,parent_id,name FROM chaika.product_groups WHERE source_id='primary'"
+                ).fetchall()
+                direct = db.execute(
+                    "SELECT g.id AS group_id,count(*) AS count FROM "
+                    + spec["base"]
+                    + " WHERE t.source_id='primary' AND "
+                    + spec["guard"]
+                    + " GROUP BY g.id",
+                    spec["params"],
+                ).fetchall()
+            parents = chart_group_parents(groups)
+            counts = {key: 0 for key in parents}
+            ungrouped = 0
+            for row in direct:
+                if row["group_id"] is None:
+                    ungrouped += row["count"]
+                    continue
+                node = row["group_id"]
+                while node is not None:
+                    counts[node] += row["count"]
+                    node = parents[node]
+            return serial(
+                {
+                    "folders": [
+                        {
+                            "id": row["id"],
+                            "parent_id": parents[row["id"]],
+                            "name": row["name"],
+                            "count": counts[row["id"]],
+                        }
+                        for row in groups
+                        if counts[row["id"]]
+                    ],
+                    "total": sum(row["count"] for row in direct),
+                    "ungrouped": ungrouped,
+                }
+            )
         clauses = ["t.source_id='primary'", spec["guard"]]
         params = list(spec["params"])
         if status:
-            if resource not in {"invoices", "outgoing", "writeoffs", "transfers"}:
-                raise HTTPException(422, "Фильтр статуса доступен для документов.")
             clauses.append("t.status=%s")
             params.append(status)
         if item_id:
@@ -883,7 +968,32 @@ class Repository:
                 params.append(
                     "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
                 )
-        with self.connection() as db:
+        connection = (
+            self.connection(repeatable=True)
+            if resource == "charts" and folder is not None
+            else self.connection()
+        )
+        with connection as db:
+            if resource == "charts" and folder is not None:
+                if folder == "ungrouped":
+                    clauses.append("(p.group_id IS NULL OR g.id IS NULL)")
+                else:
+                    groups = db.execute(
+                        "SELECT id,parent_id FROM chaika.product_groups WHERE source_id='primary'"
+                    ).fetchall()
+                    parents = chart_group_parents(groups)
+                    if folder not in parents:
+                        return serial(
+                            {
+                                "rows": [],
+                                "total": 0,
+                                "columns": [{"key": k, "label": v} for k, v in spec["columns"]],
+                                "offset": offset,
+                                "limit": 50,
+                            }
+                        )
+                    clauses.append("g.id=ANY(%s::uuid[])")
+                    params.append(chart_group_descendants(parents, folder))
             count = db.execute(
                 "SELECT count(*) AS n FROM " + spec["base"] + " WHERE " + " AND ".join(clauses),
                 params,
@@ -896,7 +1006,13 @@ class Repository:
                 + " WHERE "
                 + " AND ".join(clauses)
                 + " ORDER BY "
-                + (spec["day"] + " DESC," if spec["day"] else "")
+                + (
+                    "p.name IS NULL,p.name,t.product_id,t.date_from DESC,"
+                    if resource == "charts" and item_id is None
+                    else spec["day"] + " DESC,"
+                    if spec["day"]
+                    else ""
+                )
                 + "t.id LIMIT 50 OFFSET %s",
                 [*params, offset],
             ).fetchall()
