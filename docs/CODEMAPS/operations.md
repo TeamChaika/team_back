@@ -87,6 +87,7 @@ POS-W10, POS-TERIYAKI и POS-PANORAMA обязательно задать соо
   Для SQL-ошибок API пишет в журнал класс исключения и SQLSTATE.
 - Основные настройки: [app/core/config.py](../../app/core/config.py), web/cookies/CORS: [app/web/settings.py](../../app/web/settings.py), документы: [app/documents/config.py](../../app/documents/config.py).
 - Образцы переменных: корневой `.env.example` и `.env.assistant.example`. Читать только необходимые параметры; не выводить токены, пароли и DSN в отчёты/карты.
+- При включённом `CHAIKA_IIKO_SHARED_READ_SESSIONS` у каждого используемого сервера одна сессия для отчётов и заданий. См. [запуск, диагностику и ручное восстановление](../iiko-read-sessions.md).
 - Аналитические миграции: [supabase/migrations](../../supabase/migrations); документы: [migrations/documents](../../migrations/documents). Production-миграции применяются отдельно от CI и автодеплоя.
 - Не применять [tools/prepare_test_database.py](../../tools/prepare_test_database.py) к рабочей БД: он предназначен для пустой тестовой схемы на loopback.
 - [ops/portal/Caddyfile](../../ops/portal/Caddyfile) — вариант для собственного reverse proxy, не доказательство использования Caddy в текущем Timeweb App.

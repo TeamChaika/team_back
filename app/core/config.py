@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     iiko_password: SecretStr = SecretStr("")
     iiko_connections_file: Path | None = None
     iiko_connections_json: SecretStr = SecretStr("")
+    iiko_shared_read_sessions: bool = False
     sync_enabled: bool = False
     live_sales_enabled: bool = False
     shift_now_italiaof2_url: str = ""

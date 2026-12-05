@@ -85,17 +85,18 @@ def fetch_closed(settings, day, sources, *, cash_shift_sources=()):
         policy.require(departments)
         if {str(value) for value in departments} & policy.archived_departments:
             raise ValueError("archived_shift_venue")
-        try:
-            response = httpx.post(
-                "http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout",
-                timeout=10,
-                trust_env=False,
-            )
-            response.raise_for_status()
-            if response.json().get("state") != "logged_out":
-                raise ValueError("collector_logout_unconfirmed")
-        except httpx.ConnectError:
-            pass  # Standalone portal has no idle collector session.
+        if not getattr(settings, "iiko_shared_read_sessions", False):
+            try:
+                response = httpx.post(
+                    "http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout",
+                    timeout=10,
+                    trust_env=False,
+                )
+                response.raise_for_status()
+                if response.json().get("state") != "logged_out":
+                    raise ValueError("collector_logout_unconfirmed")
+            except httpx.ConnectError:
+                pass  # Standalone portal has no idle collector session.
         cash_registers = {}
         requested = {
             department: []

@@ -27,6 +27,7 @@ from app.services.iiko_outgoing import read_outgoing_invoices
 from app.services.iiko_products import read_products
 from app.services.iiko_transfers import read_transfers
 from app.services.iiko_writeoffs import read_writeoffs
+from app.services.read_completion import ReadCompletion, complete_read
 from app.snapshot_archive import load_snapshot_payload
 from app.sync_references import (
     Source,
@@ -557,7 +558,8 @@ def synchronize_inventory(
             "INSERT INTO chaika.sync_runs(id,job,status) VALUES(%s,%s,'running')",
             (run_id, job),
         )
-        touched, failure, logout_ok, counts = False, None, True, {}
+        touched, failure, counts = False, None, {}
+        completion = ReadCompletion(True, True, False)
         previous_catalogs = {}
         with httpx.Client(base_url=api_url, timeout=300, trust_env=False) as client:
             try:
@@ -612,14 +614,8 @@ def synchronize_inventory(
                 failure = error
             finally:
                 if touched:
-                    try:
-                        response = client.post("/api/v1/iiko/connections/primary/logout")
-                        logout_ok = (
-                            response.status_code == 200 and response.json()["state"] == "logged_out"
-                        )
-                    except Exception:
-                        logout_ok = False
-            if not logout_ok and failure is None:
+                    completion = complete_read(client, settings, "primary")
+            if not completion.completion_ok and failure is None:
                 failure = SyncError("inventory_logout_failed")
             if failure is None:
                 try:
@@ -629,6 +625,7 @@ def synchronize_inventory(
                             business_date=day.isoformat(),
                             snapshot_ids={k: v["id"] for k, v in snapshots.items()},
                             resumed_from=str(resume_run) if resume_run else None,
+                            **completion.as_counts(),
                         )
                         db.execute(
                             "UPDATE chaika.sync_runs SET status='succeeded',finished_at=now(),"
@@ -653,6 +650,7 @@ def synchronize_inventory(
                             "snapshot_ids": {k: v["id"] for k, v in snapshots.items()},
                             "business_date": day.isoformat(),
                             "resumed_from": str(resume_run) if resume_run else None,
+                            **completion.as_counts(),
                         }
                     ),
                     run_id,
@@ -669,7 +667,7 @@ def synchronize_inventory(
             "business_date": day.isoformat(),
             "counts": counts,
             "error_code": code,
-            "logout_ok": logout_ok,
+            **completion.as_counts(),
             "finished_at": datetime.now(UTC).isoformat(),
         }
         output.parent.mkdir(parents=True, exist_ok=True)

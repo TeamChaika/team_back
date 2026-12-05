@@ -15,6 +15,7 @@ from uuid import UUID
 
 from app.integrations.iiko.shift_sources import NoRedirect, nonempty_text, table_number
 from app.schemas.iiko_cash_shifts import CashShift
+from app.services.shared_reports import ShiftReports
 
 DAY_FIELD = "OpenDate.Typed"
 DEPARTMENT_FIELD = "Department.Id"
@@ -75,25 +76,30 @@ def read_closed_day(
     if not supported_url:
         raise ClosedOrdersError("Укажите HTTPS-адрес iikoServer с окончанием /resto/api.")
 
-    # iikoServer expects a SHA-1 password digest as a protocol field.
-    digest = hashlib.sha1(
-        settings.iiko_password.get_secret_value().encode(), usedforsecurity=False
-    ).hexdigest()
-    client = build_opener(ProxyHandler({}), NoRedirect)
-    auth = _request(
-        client,
-        base,
-        "auth",
-        "Вход в iikoServer",
-        params={
-            "login": settings.iiko_login,
-            "pass": digest,
-        },
-        limit=4096,
-    )
-    token = auth.decode("utf-8", errors="replace").strip()
-    if not TOKEN_PATTERN.fullmatch(token):
-        raise ClosedOrdersError("iikoServer вернул нераспознанную сессию.")
+    shared = getattr(settings, "iiko_shared_read_sessions", False)
+    if shared:
+        client = ShiftReports(settings)
+        token = None
+    else:
+        # iikoServer expects a SHA-1 password digest as a protocol field.
+        digest = hashlib.sha1(
+            settings.iiko_password.get_secret_value().encode(), usedforsecurity=False
+        ).hexdigest()
+        client = build_opener(ProxyHandler({}), NoRedirect)
+        auth = _request(
+            client,
+            base,
+            "auth",
+            "Вход в iikoServer",
+            params={
+                "login": settings.iiko_login,
+                "pass": digest,
+            },
+            limit=4096,
+        )
+        token = auth.decode("utf-8", errors="replace").strip()
+        if not TOKEN_PATTERN.fullmatch(token):
+            raise ClosedOrdersError("iikoServer вернул нераспознанную сессию.")
 
     snapshots = None
     try:
@@ -205,18 +211,27 @@ def read_closed_day(
                 if closed is not None:
                     by_source[source]["cashShiftClosed"] = closed
     finally:
-        try:
-            confirmed = _request(
-                client, base, "logout", "Выход из iikoServer", token=token, timeout=5, limit=4096
-            )
-            if confirmed.decode("utf-8", errors="replace").strip() not in {
-                token,
-                f"Connection released: {token}",
-            }:
-                raise ClosedOrdersError("iikoServer не подтвердил выход из сессии.")
-        except ClosedOrdersError:
-            if snapshots is not None:
-                raise
+        if shared:
+            client.close()
+        else:
+            try:
+                confirmed = _request(
+                    client,
+                    base,
+                    "logout",
+                    "Выход из iikoServer",
+                    token=token,
+                    timeout=5,
+                    limit=4096,
+                )
+                if confirmed.decode("utf-8", errors="replace").strip() not in {
+                    token,
+                    f"Connection released: {token}",
+                }:
+                    raise ClosedOrdersError("iikoServer не подтвердил выход из сессии.")
+            except ClosedOrdersError:
+                if snapshots is not None:
+                    raise
 
     return snapshots
 
@@ -275,6 +290,13 @@ def _cash_shift_closed(
 def _request(
     client, base, endpoint, label, *, params=None, token=None, document=None, timeout=8, limit
 ):
+    if isinstance(client, ShiftReports):
+        try:
+            return client.read(
+                endpoint, params=params, document=document, timeout=timeout, limit=limit
+            )
+        except Exception:
+            raise ClosedOrdersError(f"{label}: не удалось прочитать ответ.") from None
     suffix = f"?{urlencode(params)}" if params else ""
     accept = "*/*" if endpoint in {"auth", "logout"} else "application/json"
     headers = {"Accept": accept}

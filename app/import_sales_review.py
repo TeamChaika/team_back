@@ -38,7 +38,10 @@ def parse_review(
     manifest = json.loads((root / "manifest.json").read_text())
     if manifest["source_fingerprint"] != fingerprint or manifest.get("errors"):
         raise ValueError("sales_source_mismatch")
-    if set(manifest["reports"]) != KINDS or manifest.get("logout") != "logged_out":
+    confirmed_session = manifest.get("logout") == "logged_out" or (
+        manifest.get("session_mode") == "shared" and manifest.get("logout") == "token_cached"
+    )
+    if set(manifest["reports"]) != KINDS or not confirmed_session:
         raise ValueError("sales_incomplete")
     start = date.fromisoformat(manifest["business_date"])
     end = date.fromisoformat(manifest.get("date_to", manifest["business_date"]))

@@ -27,6 +27,7 @@ from app.manual_sync import RunRequest
 from app.schemas.sales_drilldown import DiscountDetailsQuery
 from app.services.order_topology import read_topology
 from app.services.sales_drilldown import discount_details
+from app.services.shared_reports import wait_for_collector
 from app.services.sync_jobs import SyncJobError
 from app.web.administration import create_admin_router
 from app.web.assistant import AssistantSettings, Message, answer_question
@@ -125,13 +126,23 @@ def create_portal(
 
         async def start_background():
             nonlocal scheduler
-            # Warm the shared intraday cache before long-running background syncs start.
+            if settings.sync_enabled and settings.iiko_shared_read_sessions:
+                from app.scheduler import start_process
+
+                scheduler = start_process()
+                ready = await wait_for_collector()
+                # The indicator worker has its own retry cycle even if startup is slow.
+                if hasattr(indicators, "start"):
+                    indicators.start()
+                if not ready:
+                    return
+            # Standalone mode can also warm the cache before starting any syncs.
             if live_sales:
                 try:
                     await run_in_threadpool(live_sales.get)
                 except HTTPException:
                     pass  # LiveSales logs the fixed error code; requests can retry later.
-            if settings.sync_enabled:
+            if settings.sync_enabled and scheduler is None:
                 from app.scheduler import start_process
 
                 scheduler = start_process()
@@ -143,7 +154,9 @@ def create_portal(
         try:
             if repository is None:
                 await run_in_threadpool(repo.open)
-            if hasattr(indicators, "start"):
+            if hasattr(indicators, "start") and not (
+                settings.sync_enabled and settings.iiko_shared_read_sessions
+            ):
                 indicators.start()
             background = asyncio.create_task(start_background())
             if (

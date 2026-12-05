@@ -100,7 +100,7 @@ def run_history(days, coverage, sync_window, checkpoint, stop: Event):
                 report.update(status="succeeded", skipped=True, reason=result["reason"])
                 save()
                 return report
-            if not result["counts"]["logout_ok"]:
+            if not result["counts"].get("completion_ok", result["counts"].get("logout_ok", False)):
                 raise SyncError("cash_shifts_logout_failed")
         if len(coverage) != len(days):
             raise SyncError("cash_shift_history_incomplete")
@@ -146,7 +146,8 @@ def synchronize_history(settings, start, end, stop, directory=DIRECTORY, *, incl
                 "WHERE d.source_id=%s AND d.open_day BETWEEN %s AND %s "
                 "AND coalesce(r.counts->>'partial_scope','false')='false' "
                 "AND (r.status='succeeded' OR "
-                "(r.status='failed' AND r.counts->>'logout_ok'='true'))",
+                "(r.status='failed' AND coalesce(r.counts->>'completion_ok',"
+                "r.counts->>'logout_ok')='true'))",
                 (source.id, start, end),
             ).fetchall()
         coverage = {

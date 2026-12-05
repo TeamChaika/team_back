@@ -48,18 +48,19 @@ def fetch_day(settings, day: date):
                     "filterType": "IncludeValues",
                     "values": sorted(policy.departments),
                 }
-        # Workers use this private collector too. Drop its idle session before taking a licence.
-        try:
-            response = httpx.post(
-                "http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout",
-                timeout=10,
-                trust_env=False,
-            )
-            response.raise_for_status()
-            if response.json().get("state") != "logged_out":
-                raise ValueError("live_sales_logout_failed")
-        except httpx.ConnectError:
-            pass  # Standalone portal, no private collector session exists.
+        if not getattr(settings, "iiko_shared_read_sessions", False):
+            # Drop the collector's idle session before taking a separate licence.
+            try:
+                response = httpx.post(
+                    "http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout",
+                    timeout=10,
+                    trust_env=False,
+                )
+                response.raise_for_status()
+                if response.json().get("state") != "logged_out":
+                    raise ValueError("live_sales_logout_failed")
+            except httpx.ConnectError:
+                pass  # Standalone portal, no private collector session exists.
         with TemporaryDirectory(prefix="chaika-live-") as directory:
             root = Path(directory)
 

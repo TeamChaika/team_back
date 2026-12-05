@@ -1,7 +1,8 @@
 """Создание приложения и подключение маршрутов."""
 
+import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import httpx
@@ -110,13 +111,27 @@ def create_app(
         application.state.iiko_daily_sales = IikoDailySalesService(
             settings, service, olap_sales_directory
         )
+        housekeeping = (
+            asyncio.create_task(connections.run_session_housekeeping())
+            if settings.iiko_shared_read_sessions
+            else None
+        )
         try:
             yield
         finally:
             try:
-                await connections.aclose()
+                if housekeeping is not None:
+                    housekeeping.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await housekeeping
             finally:
-                await service.aclose()
+                if settings.iiko_shared_read_sessions:
+                    await connections.aclose()
+                else:
+                    try:
+                        await connections.aclose()
+                    finally:
+                        await service.aclose()
 
     application = FastAPI(
         title=settings.app_name,

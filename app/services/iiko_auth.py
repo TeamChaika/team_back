@@ -3,10 +3,11 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from functools import partial
 from pathlib import Path
-from uuid import UUID
+from time import monotonic
+from uuid import UUID, uuid4
 
 from app.core.config import Settings
 from app.integrations.iiko.client import CatalogDownload, IikoClient
@@ -19,15 +20,84 @@ from app.schemas.iiko_transfers import TransferStatus
 from app.schemas.iiko_writeoffs import WriteoffStatus
 
 logger = logging.getLogger(__name__)
+SESSION_VALIDATION_INTERVAL_SECONDS = 3600
 
 
 class IikoAuthService:
-    def __init__(self, settings: Settings, client: IikoClient) -> None:
+    def __init__(
+        self, settings: Settings, client: IikoClient, *, connection_id: str = "primary"
+    ) -> None:
         self._configured = settings.iiko_configured
+        self._shared_read_sessions = settings.iiko_shared_read_sessions
+        self._connection_id = connection_id
         self._client = client
         self._lock = asyncio.Lock()
         self._token: str | None = None
         self._unknown = False
+        self._quarantine_details: dict[str, str] | None = None
+        self._last_validation: float | None = None
+        self._read_activity = {"logins": 0, "reads": 0, "probes": 0}
+
+    def read_activity(self) -> dict[str, int]:
+        """Successful upstream operations in this process, without tokens or payloads."""
+        return dict(self._read_activity)
+
+    def _quarantine(self, reason: str) -> None:
+        self._unknown = True
+        self._quarantine_details = {
+            "outage_id": str(uuid4()),
+            "reason": reason,
+            "quarantined_at": datetime.now(UTC).isoformat(),
+        }
+        logger.warning(
+            "iiko session quarantined connection_id=%s checked_at=%s reason=%s",
+            self._connection_id,
+            datetime.now(UTC).isoformat(),
+            reason,
+        )
+
+    def quarantine_details(self) -> dict[str, str] | None:
+        """Safe diagnostic identity for an explicitly reviewed recovery, never a token."""
+        return (
+            dict(self._quarantine_details) if self._unknown and self._quarantine_details else None
+        )
+
+    async def confirm_release(self, outage_id: str) -> IikoSessionStatus:
+        """Only a protected operator route may acknowledge externally verified release."""
+        async with self._lock:
+            if (
+                not self._shared_read_sessions
+                or not self._unknown
+                or self._token is not None
+                or self._quarantine_details is None
+                or self._quarantine_details["outage_id"] != outage_id
+            ):
+                raise IikoError(
+                    "iiko_recovery_conflict",
+                    "Подтверждение не соответствует текущему неизвестному сеансу без токена.",
+                    status_code=409,
+                )
+            self._client.forget_session()
+            self._unknown = False
+            self._quarantine_details = None
+            self._last_validation = None
+            logger.warning(
+                "iiko release manually confirmed connection_id=%s checked_at=%s outage_id=%s",
+                self._connection_id,
+                datetime.now(UTC).isoformat(),
+                outage_id,
+            )
+            return self.status()
+
+    def _require_known_session(self) -> None:
+        if self._unknown:
+            raise IikoError(
+                "iiko_session_unknown",
+                "Результат предыдущей операции неизвестен. Новый токен не запрашивается. "
+                "Выполните logout; если токен не был получен, "
+                "проверьте сессию у администратора iiko.",
+                status_code=409,
+            )
 
     def status(self) -> IikoSessionStatus:
         state = "unknown" if self._unknown else "token_cached" if self._token else "logged_out"
@@ -44,25 +114,64 @@ class IikoAuthService:
                 "Заполните CHAIKA_IIKO_BASE_URL, CHAIKA_IIKO_LOGIN и CHAIKA_IIKO_PASSWORD.",
                 status_code=503,
             )
-        if self._unknown:
-            raise IikoError(
-                "iiko_session_unknown",
-                "Результат предыдущей операции неизвестен. Новый токен не запрашивается. "
-                "Выполните logout; если токен не был получен, "
-                "проверьте сессию у администратора iiko.",
-                status_code=409,
-            )
+        self._require_known_session()
         reused = self._token is not None
         if not reused:
             try:
                 self._token = await self._client.authenticate()
+                self._read_activity["logins"] += 1
+                self._last_validation = monotonic()
             except IikoError as exc:
-                self._unknown = exc.outcome_unknown
+                if exc.outcome_unknown:
+                    self._quarantine(exc.code)
                 raise
             except asyncio.CancelledError:
-                self._unknown = True
+                self._quarantine("auth_cancelled")
                 raise
         return IikoAuthResponse(**self.status().model_dump(), reused=reused)
+
+    async def finish_read(self) -> IikoSessionStatus:
+        """Finish a reader without releasing a shared license or hiding quarantine."""
+        async with self._lock:
+            if not self._shared_read_sessions:
+                return await self._logout()
+            self._require_known_session()
+            return self.status()
+
+    def validation_due(self) -> bool:
+        return (
+            self._shared_read_sessions
+            and not self._unknown
+            and self._token is not None
+            and self._last_validation is not None
+            and monotonic() - self._last_validation >= SESSION_VALIDATION_INTERVAL_SECONDS
+        )
+
+    async def validate_active_session(self, *, enabled: bool = True) -> bool:
+        """Probe a due, known token in memory; never allocate a session for an unused server."""
+        async with self._lock:
+            if not self.validation_due():
+                return False
+            if not enabled:
+                await self._logout()
+                return False
+            # Failed probes are also rate-limited; a timeout or 403 cannot justify auth.
+            self._last_validation = monotonic()
+            for attempt in range(2):
+                assert self._token is not None
+                try:
+                    await self._client.validate_session(self._token)
+                    self._read_activity["probes"] += 1
+                    return True
+                except IikoError as exc:
+                    if exc.upstream_status_code != 401:
+                        raise
+                    self._token = None
+                    self._client.forget_session()
+                    if attempt == 1:
+                        raise
+                    await self._authenticate()
+            raise RuntimeError("Unreachable session validation state")
 
     async def download_products(self, destination: Path) -> CatalogDownload:
         return await self._download_catalog(self._client.download_products, destination)
@@ -216,6 +325,8 @@ class IikoAuthService:
         group_ids: list[UUID],
         status: CashShiftFilter,
         revision_from: int,
+        limit: int | None = None,
+        read_timeout: float | None = None,
     ) -> CatalogDownload:
         download = partial(
             self._client.download_cash_shifts,
@@ -225,6 +336,8 @@ class IikoAuthService:
             group_ids=group_ids,
             status=status,
             revision_from=revision_from,
+            limit=limit,
+            read_timeout=read_timeout,
         )
         return await self._download_catalog(download, destination)
 
@@ -240,8 +353,15 @@ class IikoAuthService:
     async def download_corporate_groups(self, destination: Path) -> CatalogDownload:
         return await self._download_catalog(self._client.download_corporate_groups, destination)
 
-    async def download_olap_sales_columns(self, destination: Path) -> CatalogDownload:
-        return await self._download_catalog(self._client.download_olap_sales_columns, destination)
+    async def download_olap_sales_columns(
+        self, destination: Path, *, limit: int | None = None, read_timeout: float | None = None
+    ) -> CatalogDownload:
+        return await self._download_catalog(
+            partial(
+                self._client.download_olap_sales_columns, limit=limit, read_timeout=read_timeout
+            ),
+            destination,
+        )
 
     async def download_events(self, destination: Path, *, day: date) -> CatalogDownload:
         return await self._download_catalog(
@@ -252,9 +372,16 @@ class IikoAuthService:
         return await self._download_catalog(self._client.download_event_types, destination)
 
     async def download_daily_sales(
-        self, destination: Path, *, query: DailySalesQuery
+        self,
+        destination: Path,
+        *,
+        query: DailySalesQuery,
+        limit: int | None = None,
+        read_timeout: float | None = None,
     ) -> CatalogDownload:
-        download = partial(self._client.download_daily_sales, query=query)
+        download = partial(
+            self._client.download_daily_sales, query=query, limit=limit, read_timeout=read_timeout
+        )
         return await self._download_catalog(download, destination)
 
     async def _download_catalog(
@@ -265,7 +392,9 @@ class IikoAuthService:
             for attempt in range(2):
                 assert self._token is not None
                 try:
-                    return await download(self._token, destination)
+                    result = await download(self._token, destination)
+                    self._read_activity["reads"] += 1
+                    return result
                 except IikoError as exc:
                     if exc.upstream_status_code != 401:
                         raise
@@ -289,11 +418,15 @@ class IikoAuthService:
             return self.status()
         try:
             await self._client.logout(self._token)
-        except (IikoError, asyncio.CancelledError):
-            self._unknown = True
+        except IikoError as exc:
+            self._quarantine(exc.code)
+            raise
+        except asyncio.CancelledError:
+            self._quarantine("logout_cancelled")
             raise
         self._token = None
         self._unknown = False
+        self._quarantine_details = None
         return self.status()
 
     async def logout(self) -> IikoSessionStatus:
