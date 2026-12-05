@@ -54,6 +54,8 @@ def test_last_known_is_durable_monotonic_and_bound_to_department(store_settings)
     assert restarted.read(SOURCE, str(DEPT)) == expected
     assert restarted.read(SOURCE, REMAPPED) is None
     assert restarted.read("POS5", DEPT) is None
+    assert restarted.read_many({SOURCE: DEPT, "POS5": DEPT}) == {SOURCE: expected}
+    assert restarted.read_many({SOURCE: REMAPPED}) == {}
 
     restarted.save(SOURCE, REMAPPED, {"asOf": expected["asOf"], "count": 1, "total": None})
     assert restarted.read(SOURCE, REMAPPED) is None
@@ -64,6 +66,7 @@ def test_last_known_is_durable_monotonic_and_bound_to_department(store_settings)
     store.save(SOURCE, DEPT, observed)
     assert store.read(SOURCE, DEPT) is None
     assert store.read(SOURCE, REMAPPED) == replacement
+    assert store.read_many({SOURCE: REMAPPED}) == {SOURCE: replacement}
 
 
 def test_save_rejects_timestamp_without_timezone():
