@@ -28,8 +28,8 @@ async def list_connections(service: IikoConnectionsDependency) -> IikoConnection
         "Каждый вызов обращается к GET /replication/serverType выбранного сервера; "
         "тип не определяется по URL. CHAIN, REPLICATED_RMS или STANDALONE_RMS. "
         "Авторизация выполняется автоматически, сессия отдельная для каждого сервера. "
-        "После чтения выполните finish-read для того же connection_id. "
-        "Явный logout освобождает лицензию."
+        "В общем режиме сессия остаётся открытой для следующих чтений. "
+        "В автономном режиме вызовите logout для освобождения лицензии."
     ),
 )
 async def get_server_type(
@@ -54,6 +54,7 @@ async def logout_connection(
 @router.post(
     "/{connection_id}/finish-read",
     response_model=IikoSessionStatus,
+    include_in_schema=False,
     summary="Завершить чтение выбранного подключения",
 )
 async def finish_read_connection(
