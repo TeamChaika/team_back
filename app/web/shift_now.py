@@ -162,6 +162,8 @@ class ShiftNow:
         self.stopped = False
         self.day = None
         self.entries = {}
+        self.last_known_loading = set()
+        self.last_known_checked = set()
         self.open_running = set()
         self.closed_running = False
 
@@ -181,6 +183,7 @@ class ShiftNow:
         venues = self.venues(scope)
         if not venues:
             raise HTTPException(403, "Нет доступных заведений для текущей смены.")
+        self._hydrate_last_known(venues)
         sources = tuple(venue["source"] for venue in venues)
         with self.lock:
             if self.stopped:
@@ -218,6 +221,41 @@ class ShiftNow:
                 "intervalMs": INTERVAL * 1000,
                 "closedDay": {"day": day.isoformat(), **self._payload("closed", sources, now)},
             }
+
+    def _hydrate_last_known(self, venues):
+        reader = getattr(self.last_known_store, "read_many", None)
+        if reader is None:
+            return
+        with self.lock:
+            if self.stopped:
+                return
+            pending = {
+                venue["source"]: venue["id"]
+                for venue in venues
+                if ("open", venue["source"]) not in self.entries
+                and venue["source"] not in self.last_known_loading
+            }
+            self.last_known_loading.update(pending)
+        if not pending:
+            return
+        try:
+            historical = reader(pending)
+            if not isinstance(historical, dict):
+                raise ValueError("invalid_last_known_result")
+            checked = set(pending)
+        except Exception:
+            LOG.warning("shift_now_last_known_store_unavailable")
+            historical = {}
+            checked = set()
+        finally:
+            with self.lock:
+                if not self.stopped:
+                    for source in pending:
+                        if source in historical:
+                            entry = self._entry("open", source)
+                            entry["state"].setdefault("lastKnown", historical[source])
+                    self.last_known_checked.update(checked)
+                self.last_known_loading.difference_update(pending)
 
     def _entry(self, mode, source):
         return self.entries.setdefault(
@@ -283,6 +321,14 @@ class ShiftNow:
             if aggregate is not None:
                 self.last_known_store.save(source, department, aggregate)
             else:
+                with self.lock:
+                    entry = self._entry("open", source)
+                    cached = entry["state"].get("lastKnown")
+                    checked = source in self.last_known_checked
+                    self.last_known_checked.discard(source)
+                    loading = source in self.last_known_loading
+                if checked or loading:
+                    return cached
                 return self.last_known_store.read(source, department)
         except Exception:
             LOG.warning("shift_now_last_known_store_unavailable")
