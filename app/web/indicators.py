@@ -30,6 +30,7 @@ from pydantic import (
 from app.integrations.iiko.client import IikoClient
 from app.integrations.iiko.errors import IikoError
 from app.services.iiko_auth import IikoAuthService
+from app.services.shared_reports import SharedReports
 from app.sync_references import SyncError, reference_lock
 from app.sync_sales_history import FixedReport, error_code
 from app.web.coverage import ZONE
@@ -177,7 +178,8 @@ def request_body(query, ids, fields, start, end, *, stores=None):
 
 
 def collect_reports(settings, bodies, *, validate_source=None, consume=None):
-    """One licensed session, sequential queries and confirmed logout on every exit."""
+    """Sequential queries using the configured owner of the licensed session."""
+    shared = getattr(settings, "iiko_shared_read_sessions", False)
     with (
         psycopg.connect(
             settings.database_url.get_secret_value(),
@@ -190,22 +192,23 @@ def collect_reports(settings, bodies, *, validate_source=None, consume=None):
         guard_requests(db, bodies)
         if validate_source is not None:
             validate_source(db, settings)
-        try:
-            response = httpx.post(
-                "http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout",
-                timeout=10,
-                trust_env=False,
-            )
-            response.raise_for_status()
-            if response.json().get("state") != "logged_out":
-                raise IikoError("iiko_session_unknown", "Выход из iiko не подтверждён.")
-        except httpx.ConnectError:
-            pass
+        if not shared:
+            try:
+                response = httpx.post(
+                    "http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout",
+                    timeout=10,
+                    trust_env=False,
+                )
+                response.raise_for_status()
+                if response.json().get("state") != "logged_out":
+                    raise IikoError("iiko_session_unknown", "Выход из iiko не подтверждён.")
+            except httpx.ConnectError:
+                pass
         with TemporaryDirectory(prefix="chaika-portal-olap-") as directory:
 
             async def collect():
-                client = IikoClient(settings)
-                auth = IikoAuthService(settings, client)
+                client = SharedReports(settings) if shared else IikoClient(settings)
+                auth = client if shared else IikoAuthService(settings, client)
                 try:
                     results = []
                     for index, body in enumerate(bodies):
@@ -227,7 +230,9 @@ def collect_reports(settings, bodies, *, validate_source=None, consume=None):
                 finally:
                     try:
                         try:
-                            if (await auth.logout()).state != "logged_out":
+                            status = await auth.finish_read() if shared else await auth.logout()
+                            accepted = {"logged_out", "token_cached"} if shared else {"logged_out"}
+                            if status.state not in accepted:
                                 raise ValueError("logout_not_confirmed")
                         except Exception as error:
                             raise IikoError(
@@ -498,7 +503,9 @@ class IndicatorService:
             try:
                 return fetch(*args, **kwargs)
             except Exception as error:
-                if error_code(error) == "iiko_session_unknown":
+                if error_code(error) == "iiko_session_unknown" and not getattr(
+                    self.settings, "iiko_shared_read_sessions", False
+                ):
                     self.session_unknown = True
                 raise
         finally:

@@ -22,6 +22,7 @@ from app.api.routes.iiko_stores import router as iiko_stores_router
 from app.api.routes.iiko_topology import router as iiko_topology_router
 from app.api.routes.iiko_transfers import router as iiko_transfers_router
 from app.api.routes.iiko_writeoffs import router as iiko_writeoffs_router
+from app.api.routes.shared_reports import router as shared_reports_router
 from app.api.routes.sync_jobs import router as sync_jobs_router
 from app.api.routes.system import router as system_router
 
@@ -47,5 +48,6 @@ api_router.include_router(iiko_olap_columns_router)
 api_router.include_router(iiko_olap_sales_router)
 api_router.include_router(iiko_topology_router)
 api_router.include_router(sync_jobs_router)
+api_router.include_router(shared_reports_router)
 
 api_router.include_router(iiko_events_router)

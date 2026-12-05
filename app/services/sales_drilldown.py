@@ -19,6 +19,7 @@ from app.integrations.iiko.errors import IikoError
 from app.schemas.sales_drilldown import DiscountDetailsQuery
 from app.services.iiko_auth import IikoAuthService
 from app.services.iiko_olap_sales import _unique_fields
+from app.services.shared_reports import SharedReports
 from app.services.sync_jobs import SyncJobError, write_json
 from app.sync_references import SyncError, configured_sources, reference_lock
 from app.sync_sales_history import FixedReport, request_for_day
@@ -143,16 +144,21 @@ def reconcile(rows, expected, discount_name=None, *, items=False):
 
 async def capture(settings, request, root):
     root.mkdir(parents=True, mode=0o700)
-    client = IikoClient(settings)
-    auth = IikoAuthService(settings, client)
+    shared = getattr(settings, "iiko_shared_read_sessions", False)
+    client = SharedReports(settings) if shared else IikoClient(settings)
+    auth = client if shared else IikoAuthService(settings, client)
     manifest = dict(request=request, started_at=datetime.now(UTC).isoformat())
+    if shared:
+        manifest["session_mode"] = "shared"
     try:
         download = await auth.download_daily_sales(root / "raw.json", query=FixedReport(request))
         manifest.update(sha256=download.sha256, received_at=datetime.now(UTC).isoformat())
     finally:
         try:
-            manifest["logout"] = (await auth.logout()).state
-            if manifest["logout"] != "logged_out":
+            status = await auth.finish_read() if shared else await auth.logout()
+            manifest["logout"] = status.state
+            accepted = {"logged_out", "token_cached"} if shared else {"logged_out"}
+            if status.state not in accepted:
                 raise SyncJobError("drilldown_logout_failed", "Не удалось завершить сессию iiko.")
         finally:
             await client.aclose()
@@ -210,12 +216,13 @@ def load_capture(db, settings, context, order_id=None):
         read_policy(db).require([context["department_id"]])
         if context["fingerprint"] != configured_sources(settings)[0].fingerprint:
             raise SyncJobError("drilldown_source_mismatch", "Настройки источника изменились.")
-        with httpx.Client(timeout=30, trust_env=False) as http:
-            response = http.post("http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout")
-            if response.status_code != 200 or response.json().get("state") != "logged_out":
-                raise SyncJobError(
-                    "drilldown_api_logout_failed", "Не удалось освободить сессию iiko."
-                )
+        if not getattr(settings, "iiko_shared_read_sessions", False):
+            with httpx.Client(timeout=30, trust_env=False) as http:
+                response = http.post("http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout")
+                if response.status_code != 200 or response.json().get("state") != "logged_out":
+                    raise SyncJobError(
+                        "drilldown_api_logout_failed", "Не удалось освободить сессию iiko."
+                    )
         request = query_for(context, order_id)
         root = BACKEND_DIR / ".local/discount-details" / str(uuid4())
         raw, manifest = asyncio.run(capture(settings, request, root))

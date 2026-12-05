@@ -30,6 +30,7 @@ from app.services.iiko_topology import (
     read_departments,
     read_replication,
 )
+from app.services.read_completion import complete_read
 from app.snapshot_archive import archive_snapshot
 from app.sync_scope import active_sources, load_scope, reference_ids, skipped
 
@@ -370,6 +371,7 @@ def synchronize(settings: Settings, api_url: str, output: Path) -> dict:
         )
         db.execute("INSERT INTO chaika.sync_runs (id,status) VALUES (%s,'running')", (run_id,))
         snapshots, touched, logout_errors = {}, [], []
+        session_retained = {}
         counts, failure = {}, None
         with httpx.Client(
             base_url=api_url, timeout=180, trust_env=False, follow_redirects=False
@@ -409,11 +411,9 @@ def synchronize(settings: Settings, api_url: str, output: Path) -> dict:
                 failure = error
             finally:
                 for source_id in touched:
-                    try:
-                        result = request("POST", f"/connections/{source_id}/logout")
-                        if result["state"] != "logged_out":
-                            raise SyncError("logout_not_confirmed")
-                    except Exception:
+                    completion = complete_read(client, settings, source_id)
+                    session_retained[source_id] = completion.session_retained
+                    if not completion.completion_ok:
                         logout_errors.append(source_id)
             if logout_errors and failure is None:
                 failure = SyncError("logout_failed")
@@ -423,6 +423,8 @@ def synchronize(settings: Settings, api_url: str, output: Path) -> dict:
                     with db.transaction():
                         counts = publish(db, sources, snapshots, physical_sources=physical_sources)
                         counts.update(scope.metadata())
+                        counts["completion_ok"] = True
+                        counts["session_retained"] = any(session_retained.values())
                         db.execute(
                             "UPDATE chaika.sync_runs SET status='succeeded',finished_at=now(),"
                             "counts=%s WHERE id=%s",
@@ -437,7 +439,14 @@ def synchronize(settings: Settings, api_url: str, output: Path) -> dict:
                 "counts=%s WHERE id=%s",
                 (
                     code,
-                    Jsonb({"raw_snapshots": len(snapshots), "logout_errors": logout_errors}),
+                    Jsonb(
+                        {
+                            "raw_snapshots": len(snapshots),
+                            "logout_errors": logout_errors,
+                            "completion_ok": not logout_errors,
+                            "session_retained": any(session_retained.values()),
+                        }
+                    ),
                     run_id,
                 ),
             )
@@ -449,6 +458,8 @@ def synchronize(settings: Settings, api_url: str, output: Path) -> dict:
             "counts": counts,
             "error_code": code,
             "logout_errors": logout_errors,
+            "completion_ok": not logout_errors,
+            "session_retained": any(session_retained.values()),
             "finished_at": datetime.now(UTC).isoformat(),
         }
         output.parent.mkdir(parents=True, exist_ok=True)

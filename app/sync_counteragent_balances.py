@@ -17,6 +17,7 @@ from app.core.config import BACKEND_DIR, Settings
 from app.schemas.iiko_balances import CounteragentBalancesQuery, CounteragentBalancesResponse
 from app.schemas.iiko_reports import AccountingReportQuery
 from app.services.iiko_balances import read_counteragent_balances
+from app.services.read_completion import ReadCompletion, complete_read
 from app.sync_references import (
     Source,
     SyncError,
@@ -218,7 +219,8 @@ def synchronize_counteragent_balances(
             "VALUES(%s,'counteragent_balances','running')",
             (run_id,),
         )
-        touched, logout_ok, failure = False, True, None
+        touched, failure = False, None
+        completion = ReadCompletion(True, True, False)
         with httpx.Client(base_url=api_url, timeout=180, trust_env=False) as client:
             try:
                 response = client.get("/api/v1/iiko/connections")
@@ -238,21 +240,15 @@ def synchronize_counteragent_balances(
                 failure = error
             finally:
                 if touched:
-                    try:
-                        response = client.post("/api/v1/iiko/connections/primary/logout")
-                        logout_ok = (
-                            response.status_code == 200 and response.json()["state"] == "logged_out"
-                        )
-                    except Exception:
-                        logout_ok = False
-        if failure is None and not logout_ok:
+                    completion = complete_read(client, settings, "primary")
+        if failure is None and not completion.completion_ok:
             failure = SyncError("counteragent_balances_logout_failed")
         if failure is None:
             try:
                 with db.transaction():
                     append_snapshot(db, run_id, snapshot)
                     counts = publish_counteragent_balances(db, snapshot)
-                    counts["logout_ok"] = logout_ok
+                    counts.update(completion.as_counts())
                     db.execute(
                         "UPDATE chaika.sync_runs SET status='succeeded',finished_at=now(),"
                         "counts=%s WHERE id=%s",
@@ -265,7 +261,7 @@ def synchronize_counteragent_balances(
             db.execute(
                 "UPDATE chaika.sync_runs SET status='failed',finished_at=now(),error_code=%s,"
                 "counts=%s WHERE id=%s",
-                (code, Jsonb({"logout_ok": logout_ok}), run_id),
+                (code, Jsonb(completion.as_counts()), run_id),
             )
             raise SyncError(code) from None
         return {

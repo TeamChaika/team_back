@@ -12,6 +12,7 @@ from app.core.config import BACKEND_DIR, Settings
 from app.event_storage import capture_snapshot, publish_events
 from app.schemas.iiko_events import EventsSyncQuery
 from app.services.iiko_events import read_event_types
+from app.services.read_completion import ReadCompletion, complete_read
 from app.sync_references import (
     SyncError,
     check_local_api,
@@ -61,7 +62,8 @@ def synchronize_events(
         db.execute(
             "INSERT INTO chaika.sync_runs(id,job,status) VALUES(%s,'events','running')", (run_id,)
         )
-        failure, touched, logout_ok = None, False, True
+        failure, touched = None, False
+        completion = ReadCompletion(True, True, False)
         with httpx.Client(base_url=api_url, timeout=180, trust_env=False) as client:
             try:
                 response = client.get("/api/v1/iiko/connections")
@@ -86,12 +88,8 @@ def synchronize_events(
                 failure = error
             finally:
                 if touched:
-                    try:
-                        r = client.post(f"/api/v1/iiko/connections/{source.id}/logout")
-                        logout_ok = r.status_code == 200 and r.json()["state"] == "logged_out"
-                    except Exception:
-                        logout_ok = False
-        if failure is None and not logout_ok:
+                    completion = complete_read(client, settings, source.id)
+        if failure is None and not completion.completion_ok:
             failure = SyncError("events_logout_failed")
         if failure is None:
             try:
@@ -99,7 +97,7 @@ def synchronize_events(
                     counts = publish_events(
                         db, run_id, snapshot, read_event_types(snapshot["metadata_raw"])
                     )
-                    counts["logout_ok"] = logout_ok
+                    counts.update(completion.as_counts())
                     db.execute(
                         "UPDATE chaika.sync_runs SET status='succeeded',finished_at=now(),"
                         "counts=%s WHERE id=%s",
@@ -112,7 +110,7 @@ def synchronize_events(
             db.execute(
                 "UPDATE chaika.sync_runs SET status='failed',finished_at=now(),error_code=%s,"
                 "counts=%s WHERE id=%s",
-                (code, Jsonb({"logout_ok": logout_ok}), run_id),
+                (code, Jsonb(completion.as_counts()), run_id),
             )
             raise SyncError(code) from None
         return {

@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 from collections.abc import AsyncIterator
@@ -83,6 +84,7 @@ class IikoClient:
         params: dict[str, str] | list[tuple[str, str]] | None = None,
         headers: dict[str, str] | None = None,
         json_body: dict | None = None,
+        read_timeout: float | None = None,
     ) -> AsyncIterator[httpx.Response]:
         url = f"{str(self._settings.iiko_base_url).rstrip('/')}/{endpoint}"
         request_timeout = (
@@ -115,11 +117,25 @@ class IikoClient:
         if endpoint == "v2/documents/writeoff":
             request_timeout = self._settings.iiko_writeoffs_timeout_seconds
         if endpoint == "v2/cashshifts/list":
-            request_timeout = self._settings.iiko_cash_shifts_timeout_seconds
+            request_timeout = read_timeout or self._settings.iiko_cash_shifts_timeout_seconds
         if endpoint == "v2/reports/olap/columns":
-            request_timeout = self._settings.iiko_olap_columns_timeout_seconds
+            request_timeout = read_timeout or self._settings.iiko_olap_columns_timeout_seconds
         if endpoint == "v2/reports/olap":
-            request_timeout = self._settings.iiko_olap_sales_timeout_seconds
+            request_timeout = read_timeout or self._settings.iiko_olap_sales_timeout_seconds
+        connecting = False
+        sending_started = False
+
+        async def trace(event: str, info: dict) -> None:
+            nonlocal connecting, sending_started
+            # Only httpcore's explicit connection phase proves an outer timeout unsent.
+            # Missing/unknown trace events must never clear an uncertain auth outcome.
+            if event in {"connection.connect_tcp.started", "connection.start_tls.started"}:
+                connecting = True
+            elif event in {"connection.connect_tcp.complete", "connection.start_tls.complete"}:
+                connecting = False
+            elif "send_request" in event and event.endswith(".started"):
+                sending_started = True
+
         try:
             async with (
                 asyncio.timeout(request_timeout),
@@ -130,6 +146,7 @@ class IikoClient:
                     headers=headers,
                     timeout=request_timeout,
                     json=json_body,
+                    extensions={"trace": trace} if endpoint == "auth" else None,
                 ) as response,
             ):
                 if response.status_code != 200:
@@ -147,19 +164,25 @@ class IikoClient:
                         outcome_unknown=True,
                     )
                 yield response
-        except (httpx.TimeoutException, TimeoutError):
+        except (httpx.TimeoutException, TimeoutError) as exc:
+            unsent_auth = endpoint == "auth" and (
+                isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout))
+                or (connecting and not sending_started)
+            )
             raise IikoError(
                 "iiko_timeout",
-                "iiko не ответил вовремя. Результат операции неизвестен.",
+                "Не удалось подключиться к iiko вовремя. Запрос авторизации не отправлен."
+                if unsent_auth
+                else "iiko не ответил вовремя. Результат операции неизвестен.",
                 status_code=504,
-                outcome_unknown=True,
+                outcome_unknown=not unsent_auth,
             ) from None
 
-        except httpx.RequestError:
+        except httpx.RequestError as exc:
             raise IikoError(
                 "iiko_unavailable",
                 "Ошибка соединения с iiko. Проверьте адрес, сеть и TLS.",
-                outcome_unknown=True,
+                outcome_unknown=not (endpoint == "auth" and isinstance(exc, httpx.ConnectError)),
             ) from None
 
     async def _request(
@@ -206,6 +229,30 @@ class IikoClient:
                 outcome_unknown=True,
             )
         self._http.cookies.clear()
+
+    async def validate_session(self, token: str) -> None:
+        """Consume a small authenticated probe without writing RAW snapshots."""
+        body = bytearray()
+        async with self._stream_response(
+            "replication/serverType", headers={"Cookie": f"key={token}"}
+        ) as response:
+            async for chunk in response.aiter_bytes():
+                if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
+                    raise IikoError(
+                        "iiko_server_type_too_large",
+                        "Ответ iiko превысил допустимый размер проверки сессии.",
+                    )
+                body.extend(chunk)
+        try:
+            text = body.decode("utf-8").strip()
+            server_type = json.loads(text) if text.startswith('"') else text
+            if server_type not in {"CHAIN", "REPLICATED_RMS", "STANDALONE_RMS"}:
+                raise ValueError("Unknown server type")
+        except ValueError:
+            raise IikoError(
+                "iiko_server_type_invalid_response",
+                "iiko вернул неизвестный формат или тип сервера.",
+            ) from None
 
     async def download_products(self, token: str, destination: Path) -> CatalogDownload:
         return await self._download_file(
@@ -488,6 +535,8 @@ class IikoClient:
         group_ids: list[UUID],
         status: CashShiftFilter,
         revision_from: int,
+        limit: int | None = None,
+        read_timeout: float | None = None,
     ) -> CatalogDownload:
         params = [
             ("openDateFrom", open_date_from.isoformat()),
@@ -502,7 +551,8 @@ class IikoClient:
             token,
             destination,
             params=params,
-            max_bytes=self._settings.iiko_cash_shifts_max_response_bytes,
+            max_bytes=limit or self._settings.iiko_cash_shifts_max_response_bytes,
+            read_timeout=read_timeout,
             error_code="iiko_cash_shifts_too_large",
         )
 
@@ -527,13 +577,21 @@ class IikoClient:
             error_code="iiko_replication_too_large",
         )
 
-    async def download_olap_sales_columns(self, token: str, destination: Path) -> CatalogDownload:
+    async def download_olap_sales_columns(
+        self,
+        token: str,
+        destination: Path,
+        *,
+        limit: int | None = None,
+        read_timeout: float | None = None,
+    ) -> CatalogDownload:
         return await self._download_file(
             "v2/reports/olap/columns",
             token,
             destination,
             params={"reportType": "SALES"},
-            max_bytes=self._settings.iiko_olap_columns_max_response_bytes,
+            max_bytes=limit or self._settings.iiko_olap_columns_max_response_bytes,
+            read_timeout=read_timeout,
             error_code="iiko_olap_columns_too_large",
         )
 
@@ -563,7 +621,13 @@ class IikoClient:
         )
 
     async def download_daily_sales(
-        self, token: str, destination: Path, *, query: DailySalesQuery
+        self,
+        token: str,
+        destination: Path,
+        *,
+        query: DailySalesQuery,
+        limit: int | None = None,
+        read_timeout: float | None = None,
     ) -> CatalogDownload:
         return await self._download_file(
             "v2/reports/olap",
@@ -571,7 +635,8 @@ class IikoClient:
             destination,
             params={},
             json_body=query.iiko_body(),
-            max_bytes=self._settings.iiko_olap_sales_max_response_bytes,
+            max_bytes=limit or self._settings.iiko_olap_sales_max_response_bytes,
+            read_timeout=read_timeout,
             error_code="iiko_olap_sales_too_large",
         )
 
@@ -586,6 +651,7 @@ class IikoClient:
         error_code: str,
         accept: str = "application/json",
         json_body: dict | None = None,
+        read_timeout: float | None = None,
     ) -> CatalogDownload:
         size = 0
         digest = hashlib.sha256()
@@ -594,6 +660,7 @@ class IikoClient:
             params=params,
             headers={"Cookie": f"key={token}", "Accept": accept},
             json_body=json_body,
+            read_timeout=read_timeout,
         ) as response:
             descriptor = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             with os.fdopen(descriptor, "wb") as output:

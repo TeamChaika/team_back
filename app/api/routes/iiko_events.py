@@ -31,7 +31,7 @@ router = APIRouter(tags=["RMS — события и топология"], depend
     summary="Получить события одного дня с RMS",
     description=(
         "Сохраняет приватный локальный снимок и метаданные. Возвращает только счётчики. "
-        "Сессия iiko закрывается автоматически."
+        "Чтение iiko завершается автоматически."
     ),
 )
 async def get_events(
@@ -39,6 +39,7 @@ async def get_events(
     query: Annotated[EventsDayQuery, Query()],
     connections: IikoConnectionsDependency,
     response: Response,
+    settings: SettingsDependency,
 ):
     response.headers["Cache-Control"] = "no-store"
     if source_id == "primary":
@@ -47,7 +48,10 @@ async def get_events(
     try:
         return await capture_events(connections, source_id, query.date)
     finally:
-        await connection.auth.logout()
+        if getattr(settings, "iiko_shared_read_sessions", False):
+            await connection.auth.finish_read()
+        else:
+            await connection.auth.logout()
 
 
 @router.post(

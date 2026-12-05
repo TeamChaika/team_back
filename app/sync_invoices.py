@@ -19,6 +19,7 @@ from psycopg.types.json import Jsonb
 from app.core.config import BACKEND_DIR, Settings
 from app.invoice_lines import numbered_invoice_items
 from app.outgoing_storage import publish_outgoing_invoices
+from app.services.read_completion import ReadCompletion, complete_read
 from app.sync_inventory import capture_inventory, publish_writeoffs, upsert_rows
 from app.sync_references import (
     Source,
@@ -364,7 +365,8 @@ def synchronize_histories(
             for job in requests:
                 run_id, progress = prepare_run(db, source, start, end, job.resume, job.resource)
                 jobs.append((job, run_id, progress))
-        failure, touched, logout_ok = None, False, None
+        failure, touched = None, False
+        completion = ReadCompletion(True, None, False)
         try:
             if on_ready is not None:
                 on_ready()
@@ -393,14 +395,8 @@ def synchronize_histories(
             failure = error
         finally:
             if touched or any(job.resume for job in requests):
-                try:
-                    response = client.post("/api/v1/iiko/connections/primary/logout")
-                    logout_ok = response.status_code == 200 and (
-                        response.json()["state"] == "logged_out"
-                    )
-                except Exception:
-                    logout_ok = False
-        if logout_ok is False and failure is None:
+                completion = complete_read(client, settings, "primary")
+        if not completion.completion_ok and failure is None:
             failure = SyncError("invoice_history_logout_failed")
         code = (
             (str(failure) if isinstance(failure, SyncError) else type(failure).__name__)
@@ -410,7 +406,11 @@ def synchronize_histories(
         reports = []
         for job, run_id, progress in jobs:
             incomplete = date.fromisoformat(progress["next_date"]) <= end
-            status = "failed" if failure and (incomplete or logout_ok is False) else "succeeded"
+            status = (
+                "failed"
+                if failure and (incomplete or not completion.completion_ok)
+                else "succeeded"
+            )
             job_code = code if status == "failed" else None
             try:
                 db.execute(
@@ -429,7 +429,7 @@ def synchronize_histories(
                     progress,
                     mirror=job.mirror,
                     error_code=job_code,
-                    logout_ok=logout_ok,
+                    **completion.as_counts(),
                 )
             )
         if failure or any(report["status"] == "failed" for report in reports):

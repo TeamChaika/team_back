@@ -339,6 +339,8 @@ def main():
             "127.0.0.1",
             "--port",
             "8010",
+            "--workers",
+            "1",
             "--no-access-log",
         ],
         cwd=BACKEND_DIR,
