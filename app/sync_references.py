@@ -52,6 +52,24 @@ def reference_lock(db: psycopg.Connection):
         db.execute("SELECT pg_advisory_unlock(%s)", (LOCK_ID,))
 
 
+@contextmanager
+def shared_report_lock(db: psycopg.Connection):
+    """Allow concurrent collector reads, excluding sync and scope changes."""
+    if not db.execute("SELECT pg_try_advisory_lock_shared(%s)", (LOCK_ID,)).fetchone()[0]:
+        # Wait briefly for a publisher. Only the lock survives this transaction,
+        # so the dedicated autocommit connection stays idle during iiko requests.
+        try:
+            with db.transaction():
+                db.execute("SET LOCAL lock_timeout = '4s'")
+                db.execute("SELECT pg_advisory_lock_shared(%s)", (LOCK_ID,))
+        except psycopg.errors.LockNotAvailable:
+            raise SyncError("sync_already_running") from None
+    try:
+        yield
+    finally:
+        db.execute("SELECT pg_advisory_unlock_shared(%s)", (LOCK_ID,))
+
+
 @dataclass(frozen=True)
 class Source:
     id: str

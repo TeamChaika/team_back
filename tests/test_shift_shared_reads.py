@@ -130,7 +130,8 @@ def test_shared_shift_fetch_keeps_policy_source_and_register_guards(monkeypatch)
 
     db = SimpleNamespace(execute=execute)
     monkeypatch.setattr(shift_now.psycopg, "connect", lambda *a, **k: nullcontext(db))
-    monkeypatch.setattr(shift_now, "reference_lock", lambda _: nullcontext())
+    monkeypatch.setattr(shift_now, "reference_lock", forbidden)
+    monkeypatch.setattr(shift_now, "shared_report_lock", lambda _: nullcontext())
     monkeypatch.setattr(shift_now, "verify_primary", lambda *a: calls.append("verify"))
     monkeypatch.setattr(
         shift_now, "read_policy", lambda _: SyncPolicy(departments=frozenset({str(A)}))

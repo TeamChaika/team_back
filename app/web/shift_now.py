@@ -23,7 +23,7 @@ from app.integrations.iiko.shift_sources import (
     read_snapshot,
     source_configuration,
 )
-from app.sync_references import reference_lock
+from app.sync_references import reference_lock, shared_report_lock
 from app.web.kitchen_heatmap import verify_primary
 from app.web.permissions import sections_for
 from app.web.sync_policy import SyncPolicy, read_policy
@@ -71,6 +71,7 @@ def fetch_closed(settings, day, sources, *, cash_shift_sources=()):
     """Share the licensed-session lock with sync, live sales and indicators."""
     configuration = source_configuration(settings)
     departments = {configuration[source][1]: source for source in sources}
+    shared = getattr(settings, "iiko_shared_read_sessions", False)
     with (
         psycopg.connect(
             settings.database_url.get_secret_value(),
@@ -78,14 +79,14 @@ def fetch_closed(settings, day, sources, *, cash_shift_sources=()):
             connect_timeout=10,
             application_name="chaika-shift-now",
         ) as db,
-        reference_lock(db),
+        (shared_report_lock(db) if shared else reference_lock(db)),
     ):
         verify_primary(db, settings)
         policy = read_policy(db)
         policy.require(departments)
         if {str(value) for value in departments} & policy.archived_departments:
             raise ValueError("archived_shift_venue")
-        if not getattr(settings, "iiko_shared_read_sessions", False):
+        if not shared:
             try:
                 response = httpx.post(
                     "http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout",

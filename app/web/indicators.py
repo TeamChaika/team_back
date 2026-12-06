@@ -31,7 +31,7 @@ from app.integrations.iiko.client import IikoClient
 from app.integrations.iiko.errors import IikoError
 from app.services.iiko_auth import IikoAuthService
 from app.services.shared_reports import SharedReports
-from app.sync_references import SyncError, reference_lock
+from app.sync_references import SyncError, reference_lock, shared_report_lock
 from app.sync_sales_history import FixedReport, error_code
 from app.web.coverage import ZONE
 from app.web.sync_policy import SyncPolicy, guard_requests
@@ -187,7 +187,7 @@ def collect_reports(settings, bodies, *, validate_source=None, consume=None):
             connect_timeout=10,
             application_name="chaika-indicators",
         ) as db,
-        reference_lock(db),
+        (shared_report_lock(db) if shared else reference_lock(db)),
     ):
         guard_requests(db, bodies)
         if validate_source is not None:
