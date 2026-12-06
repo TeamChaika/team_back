@@ -234,7 +234,8 @@ class IikoClient:
         """Consume a small authenticated probe without writing RAW snapshots."""
         body = bytearray()
         async with self._stream_response(
-            "replication/serverType", headers={"Cookie": f"key={token}"}
+            "replication/serverType",
+            headers={"Cookie": f"key={token}", "Accept": "application/json"},
         ) as response:
             async for chunk in response.aiter_bytes():
                 if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
