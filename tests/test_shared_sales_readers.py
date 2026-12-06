@@ -152,7 +152,8 @@ def test_shared_drilldown_keeps_token_and_rejects_unknown(tmp_path, monkeypatch,
 def test_shared_indicators_preserve_guards_and_recover_after_collector_unknown(monkeypatch):
     events = shared_reader(monkeypatch, indicators)
     monkeypatch.setattr(indicators.psycopg, "connect", lambda *a, **k: nullcontext(None))
-    monkeypatch.setattr(indicators, "reference_lock", lambda _: nullcontext())
+    monkeypatch.setattr(indicators, "reference_lock", forbidden)
+    monkeypatch.setattr(indicators, "shared_report_lock", lambda _: nullcontext())
     monkeypatch.setattr(indicators, "guard_requests", lambda *a: events.append("guard"))
     monkeypatch.setattr(indicators.httpx, "post", forbidden)
     settings = SimpleNamespace(
@@ -189,7 +190,8 @@ def configured_shared():
 def test_shared_live_sales_does_not_preflight_logout(review, monkeypatch):
     _, manifest = review
     monkeypatch.setattr(live_sales.psycopg, "connect", lambda *a, **k: nullcontext(None))
-    monkeypatch.setattr(live_sales, "reference_lock", lambda _: nullcontext())
+    monkeypatch.setattr(live_sales, "reference_lock", forbidden)
+    monkeypatch.setattr(live_sales, "shared_report_lock", lambda _: nullcontext())
     monkeypatch.setattr(
         live_sales, "configured_sources", lambda _: [SimpleNamespace(fingerprint="test-source")]
     )

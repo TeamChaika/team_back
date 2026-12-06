@@ -17,7 +17,7 @@ import psycopg
 from fastapi import HTTPException
 
 from app.import_sales_review import METRICS, parse_review
-from app.sync_references import configured_sources, reference_lock
+from app.sync_references import configured_sources, reference_lock, shared_report_lock
 from app.sync_sales_history import approved_templates, collect_day, error_code
 from app.web.coverage import ZONE
 from app.web.sync_policy import SyncPolicy, read_policy
@@ -27,8 +27,9 @@ log = logging.getLogger(__name__)
 
 
 def fetch_day(settings, day: date):
-    """Capture one immutable accounting date under the existing source mutex."""
+    """Capture one immutable accounting date while the source scope is pinned."""
     source = configured_sources(settings)[0]
+    shared = getattr(settings, "iiko_shared_read_sessions", False)
     with (
         psycopg.connect(
             settings.database_url.get_secret_value(),
@@ -36,7 +37,7 @@ def fetch_day(settings, day: date):
             connect_timeout=10,
             application_name="chaika-live-sales",
         ) as db,
-        reference_lock(db),
+        (shared_report_lock(db) if shared else reference_lock(db)),
     ):
         policy = read_policy(db)
         policy.require(policy.departments or [])
@@ -48,7 +49,7 @@ def fetch_day(settings, day: date):
                     "filterType": "IncludeValues",
                     "values": sorted(policy.departments),
                 }
-        if not getattr(settings, "iiko_shared_read_sessions", False):
+        if not shared:
             # Drop the collector's idle session before taking a separate licence.
             try:
                 response = httpx.post(
