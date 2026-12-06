@@ -2,7 +2,6 @@
 
 import logging
 
-import httpx
 import psycopg
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
@@ -11,6 +10,7 @@ from starlette.concurrency import run_in_threadpool
 from app.documents import password_recovery as recovery
 from app.documents.service import DocumentService
 from app.web.auth import ACCESS_COOKIE, REFRESH_COOKIE, LoginLimiter
+from app.web.employee_passwords import update_auth_password
 
 logger = logging.getLogger(__name__)
 
@@ -30,37 +30,27 @@ def reset(service, web, repo, payload, *, transport=None):
     # a lost DB commit may authorize replaying the same bearer credential.
     with service.database.connection() as db:
         recovery.locked_identity(db, ticket)
+        confirmed = False
         try:
-            with httpx.Client(
-                timeout=httpx.Timeout(15, connect=3),
-                trust_env=False,
-                follow_redirects=False,
-                transport=transport,
-            ) as client:
-                response = client.put(
-                    web.supabase_url.rstrip("/")
-                    + "/auth/v1/admin/users/"
-                    + str(ticket["portal_id"]),
-                    headers={"apikey": key, "Authorization": "Bearer " + key},
-                    json={"password": payload.new_password.get_secret_value()},
+            with repo.changing_password(
+                ticket["portal_id"], recovery_issued_at=ticket["created_at"]
+            ):
+                confirmed = update_auth_password(
+                    web,
+                    ticket["portal_id"],
+                    payload.new_password.get_secret_value(),
+                    transport=transport,
                 )
-            confirmed = response.status_code == 200 and response.json().get("id") == str(
-                ticket["portal_id"]
-            )
-        except (httpx.HTTPError, ValueError, AttributeError):
-            confirmed = False
-        if not confirmed:
-            logger.warning("telegram_password_recovery_unconfirmed")
-            raise HTTPException(
-                503,
-                "Результат смены пароля не подтверждён. Попробуйте войти с новым паролем; "
-                "при необходимости запросите новую ссылку через 10 минут.",
-            )
-        # Supabase admin password update atomically revokes all sessions. Portal session
-        # validation calls GET /user for every request, so revoked sessions are rejected.
-        try:
-            repo.complete_password_change(ticket["portal_id"])
+                if not confirmed:
+                    logger.warning("telegram_password_recovery_unconfirmed")
+                    raise HTTPException(
+                        503,
+                        "Результат смены пароля не подтверждён. Попробуйте войти с новым "
+                        "паролем. При необходимости запросите новую ссылку через 10 минут.",
+                    )
         except (psycopg.Error, HTTPException):
+            if not confirmed:
+                raise
             logger.warning("telegram_password_recovery_completion_failed")
             raise HTTPException(
                 503,

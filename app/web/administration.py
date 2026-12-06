@@ -11,7 +11,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
-from app.web import purchase_digest
+from app.web import employee_passwords, purchase_digest
+from app.web.auth import ACCESS_COOKIE, LoginLimiter
 from app.web.low_markup_reports import DestinationWrite, read_settings, save_destination
 from app.web.operation_settings import (
     OperationSettingsWrite,
@@ -436,6 +437,8 @@ class Administration:
 def create_admin_router(access, repo, web, store=None):
     router = APIRouter(prefix="/api/management", tags=["management"])
     store = store or Administration(repo)
+    resets = LoginLimiter(5)
+    Caller = Annotated[Scope, Depends(access)]
 
     async def admin(request: Request, scope: Annotated[Scope, Depends(access)]):
         require_admin(scope.user)
@@ -478,8 +481,33 @@ def create_admin_router(access, repo, web, store=None):
         return save_operation_settings(store, actor, payload)
 
     @router.get("/accounts")
-    def accounts(actor: Admin):
-        return store.catalog()
+    def accounts(actor: Admin, scope: Caller):
+        directory = store.catalog()
+        allowed = bool(web.auth_admin_key.get_secret_value()) and employee_passwords.can_issue(
+            scope.user
+        )
+        for employee in directory["users"]:
+            employee["can_reset_password"] = allowed and employee_passwords.eligible(
+                actor, employee
+            )
+        return directory
+
+    @router.post("/accounts/{user_id}/reset-password")
+    async def reset_password(
+        user_id: UUID, payload: employee_passwords.EmployeePasswordReset,
+        request: Request, actor: Admin, scope: Caller,
+    ):
+        if not employee_passwords.can_issue(scope.user) or user_id == actor:
+            raise HTTPException(403, "Сброс пароля сотрудника доступен только владельцу сети.")
+        if not web.auth_admin_key.get_secret_value():
+            raise HTTPException(503, "Сброс пароля не настроен.")
+        resets.check(str(actor))
+        await employee_passwords.confirm_owner(
+            request.app.state.auth, actor, request.cookies[ACCESS_COOKIE], payload.owner_password
+        )
+        return await run_in_threadpool(
+            employee_passwords.issue, store, actor, user_id, payload.revision, web
+        )
 
     @router.post("/accounts", status_code=201)
     async def create_account(payload: NewAccount, request: Request, actor: Admin):

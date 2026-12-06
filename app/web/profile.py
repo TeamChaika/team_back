@@ -6,6 +6,7 @@ from uuid import UUID
 
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.concurrency import contextmanager_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from starlette.concurrency import run_in_threadpool
@@ -101,12 +102,15 @@ def create_profile_router(access, repo):
         auth = request.app.state.auth
         auth.check_origin(request)
         passwords.check(str(scope.user["id"]))
-        session = await change_password(
-            auth, scope.user["id"], request.cookies[ACCESS_COOKIE], payload
-        )
+        session = None
         try:
-            await run_in_threadpool(repo.complete_password_change, scope.user["id"])
+            async with contextmanager_in_threadpool(repo.changing_password(scope.user["id"])):
+                session = await change_password(
+                    auth, scope.user["id"], request.cookies[ACCESS_COOKIE], payload
+                )
         except psycopg.Error:
+            if session is None:
+                raise
             # Auth has already saved the password. Preserve the new session but do not
             # claim that the database gate was cleared after an unconfirmed commit.
             logger.warning("profile_password_completion_failed")

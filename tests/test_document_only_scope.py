@@ -18,9 +18,12 @@ class DocumentDatabase(PermissionDatabase):
     analytics = False
     all_departments = False
     password_change_required = False
+    last_reset = None
     profile_reads = 0
 
     def execute(self, sql, params=None):
+        if "chaika.portal_admin_audit" in sql:
+            return Rows([self.last_reset] if self.last_reset else [])
         if "chaika.web_users" in sql:
             self.profile_reads += 1
             return Rows(

@@ -39,6 +39,12 @@ def web():
     return WebSettings(_env_file=None, auth_admin_key="fake-admin", anon_key="fake")
 
 
+def password_repository():
+    repo = FakeRepository()
+    repo.complete_password_change = Mock()
+    return repo
+
+
 def test_only_unique_existing_active_binding(linked):
     with pytest.raises(HTTPException):
         recovery.issue(linked, 9002)
@@ -108,7 +114,7 @@ def test_unlink_or_relink_invalidates_outstanding_token(linked):
 
 def test_confirmed_update_only_target_password_and_completion(linked):
     token = raw(linked)
-    repo = Mock()
+    repo = password_repository()
 
     def provider(request):
         assert request.method == "PUT"
@@ -131,7 +137,7 @@ def test_confirmed_update_only_target_password_and_completion(linked):
 
 @pytest.mark.parametrize("mode", ["timeout", "500", "wrong-user", "invalid-json"])
 def test_unknown_update_never_retries_or_clears_gate(linked, mode):
-    token, repo, calls = raw(linked), Mock(), []
+    token, repo, calls = raw(linked), password_repository(), []
 
     def provider(request):
         calls.append(request)
@@ -257,7 +263,7 @@ def test_ambiguous_legacy_bindings_fail_closed(linked):
 def test_lost_completion_keeps_token_spent(linked):
     import psycopg
 
-    token, repo = raw(linked), Mock()
+    token, repo = raw(linked), password_repository()
     repo.complete_password_change.side_effect = psycopg.OperationalError("synthetic")
     with pytest.raises(HTTPException) as error:
         reset(

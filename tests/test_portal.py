@@ -1,5 +1,6 @@
 """Website security contracts, without real accounts or upstream iiko requests."""
 
+from contextlib import contextmanager
 from datetime import datetime
 from uuid import UUID
 
@@ -36,6 +37,11 @@ class FakeRepository:
     def complete_password_change(self, user_id):
         assert user_id == USER
         self.password_change_required = False
+
+    @contextmanager
+    def changing_password(self, user_id, **kwargs):
+        yield
+        self.complete_password_change(user_id)
 
     def portal_scope(self, user_id):
         return self.scope(user_id)

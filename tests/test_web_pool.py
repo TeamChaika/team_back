@@ -170,13 +170,14 @@ def test_password_completion_writes_only_active_self_with_runtime_role(db):
 
     repo = object.__new__(Repository)
     repo._pool = Pool()
-    repo.complete_password_change(active_id)
+    with repo.changing_password(active_id):
+        pass
     assert db.execute(
         "SELECT password_change_required,password_changed_at IS NOT NULL,sections "
         "FROM chaika.web_users WHERE id=%s", (active_id,)
     ).fetchone() == (False, True, ["transfers"])
-    with pytest.raises(HTTPException) as denied:
-        repo.complete_password_change(disabled_id)
+    with pytest.raises(HTTPException) as denied, repo.changing_password(disabled_id):
+        pytest.fail("An inactive user reached Auth")
     assert denied.value.status_code == 403
     assert db.execute(
         "SELECT password_change_required,password_changed_at FROM chaika.web_users WHERE id=%s",
