@@ -8,6 +8,7 @@ from decimal import Decimal, localcontext
 from uuid import UUID
 
 from fastapi import HTTPException
+from psycopg.errors import LockNotAvailable
 from psycopg.rows import dict_row
 
 from app.core.config import Settings
@@ -15,6 +16,7 @@ from app.core.postgres_pool import RecoveringConnectionPool
 from app.sync_indicator_filters import read_filters
 from app.web.balances import product_suggestions, read_balances
 from app.web.coverage import financial_scope_gaps, partial_days
+from app.web.employee_passwords import BUSY, STARTED, check_temporary_password, latest_reset
 from app.web.overview import read_overview
 from app.web.permissions import (
     ANALYTICS_SECTIONS,
@@ -69,6 +71,14 @@ def chart_group_descendants(parents, root):
         result.append(node)
         pending.extend(children.get(node, ()))
     return result
+
+
+class NoRestaurants(HTTPException):
+    """Distinguish missing analytics grants from an inactive or invalid account."""
+
+    def __init__(self, user):
+        super().__init__(403, "Нет доступа к выбранному ресторану.")
+        self.identity = {key: user[key] for key in ("id", "display_name", "role") if key in user}
 
 
 @dataclass(frozen=True)
@@ -303,7 +313,9 @@ class Repository:
             }
             allowed = containing & allowed if (all_departments or department_grants) else containing
             user["warehouse_ids"] = sorted(warehouse_ids, key=str)
-        if (not allowed and not restricted) or not set(selection).issubset(allowed):
+        if not allowed and not restricted and not selection:
+            raise NoRestaurants(user)
+        if not set(selection).issubset(allowed):
             raise HTTPException(403, "Нет доступа к выбранному ресторану.")
         departments = tuple(
             sorted((n for n in nodes if n["id"] in allowed), key=lambda n: n["name"] or "")
@@ -356,6 +368,7 @@ class Repository:
             if not user:
                 raise HTTPException(403, "Доступ к Chaika Team не назначен или отключён.")
             if user.get("password_change_required"):
+                check_temporary_password(latest_reset(db, user_id))
                 return Scope(user, (), None, (), ())
             sections = sections_for(user)
             if not IIKO_SECTIONS.intersection(sections):
@@ -376,18 +389,39 @@ class Repository:
                     return Scope(user, (), None, (), ())
             return self._read_scope(db, user_id, user=user)
 
-    def complete_password_change(self, user_id: UUID) -> None:
-        """Called only after Auth confirms a new password for this authenticated account."""
+    @contextmanager
+    def changing_password(self, user_id: UUID, *, recovery_issued_at=None):
+        """Serialize profile and Telegram updates with owner resets. Clear on success only."""
         self._pool.open()
-        with self._pool.connection() as db, db.transaction():
+        with self._pool.connection() as db, db.transaction(), db.cursor(row_factory=dict_row) as c:
             db.execute("SET LOCAL statement_timeout='15000ms'")
-            changed = db.execute(
+            try:
+                user = c.execute(
+                    "SELECT revision,password_change_required FROM chaika.web_users "
+                    "WHERE id=%s AND active FOR UPDATE NOWAIT", (user_id,),
+                ).fetchone()
+            except LockNotAvailable:
+                raise HTTPException(409, BUSY) from None
+            if not user:
+                raise HTTPException(403, "Доступ к Chaika Team не назначен или отключён.")
+            if user["password_change_required"] or recovery_issued_at is not None:
+                last = latest_reset(c, user_id)
+                if recovery_issued_at is not None:
+                    if last and recovery_issued_at <= last["created_at"]:
+                        raise HTTPException(400, "Ссылка устарела. Запросите новую в Telegram.")
+                    if last and last["action"] == STARTED:
+                        check_temporary_password(last)
+                else:
+                    check_temporary_password(last)
+            yield
+            changed = c.execute(
                 "UPDATE chaika.web_users SET password_change_required=false,"
-                "password_changed_at=now() WHERE id=%s AND active RETURNING id",
-                (user_id,),
+                "password_changed_at=clock_timestamp() WHERE id=%s AND active AND revision=%s "
+                "RETURNING id",
+                (user_id, user["revision"]),
             ).fetchone()
             if not changed:
-                raise HTTPException(403, "Доступ к Chaika Team не назначен или отключён.")
+                raise HTTPException(409, BUSY)
 
     def deposit_users(self):
         with self.connection() as db:

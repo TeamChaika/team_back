@@ -57,7 +57,7 @@ from app.web.permissions import (
     warehouse_capabilities,
 )
 from app.web.profile import create_profile_router
-from app.web.repository import Repository, Scope, serial
+from app.web.repository import NoRestaurants, Repository, Scope, serial
 from app.web.settings import WebSettings
 from app.web.shift_last_known import PostgresShiftLastKnown
 from app.web.shift_now import ShiftNow, create_shift_now_router
@@ -313,6 +313,13 @@ def create_portal(
 
     ReportAccess = Annotated[Scope, Depends(report_access)]
 
+    def identity_scope(user_id):
+        try:
+            return repo.portal_scope(user_id)
+        except NoRestaurants as exc:
+            # Only login and personal password routes use this. No business grants.
+            return Scope({**exc.identity, "identity_only": True}, (), None, (), ())
+
     async def portal_access(request: Request):
         started = perf_counter()
         user_id = await request.app.state.auth.user(request.cookies.get(ACCESS_COOKIE))
@@ -327,7 +334,11 @@ def create_portal(
             str(user_id),
             "Сотрудник",
         )
-        scope = await run_in_threadpool(repo.portal_scope, user_id)
+        personal = (request.method, request.url.path) in {
+            ("GET", "/api/me"),
+            ("POST", "/api/profile/password"),
+        }
+        scope = await run_in_threadpool(identity_scope if personal else repo.portal_scope, user_id)
         context = request.state.support_context
         request.state.support_context = Context(
             context.company_id,
@@ -335,10 +346,7 @@ def create_portal(
             context.actor_id,
             scope.user.get("display_name", "Сотрудник"),
         )
-        if (request.method, request.url.path) not in {
-            ("GET", "/api/me"),
-            ("POST", "/api/profile/password"),
-        }:
+        if not personal:
             require_personal_password(scope.user)
         request.state.timings = [
             ("auth", (authenticated - started) * 1000),
@@ -391,7 +399,7 @@ def create_portal(
             json={"email": email, "password": payload.password.get_secret_value()},
         )
         user_id = await auth.user(result["access_token"])
-        scope = await run_in_threadpool(repo.portal_scope, user_id)
+        scope = await run_in_threadpool(identity_scope, user_id)
         auth.cookies(response, result)
         return {
             "name": scope.user["display_name"],
@@ -409,7 +417,7 @@ def create_portal(
             "POST", "token?grant_type=refresh_token", json={"refresh_token": token}
         )
         user_id = await auth.user(result["access_token"])
-        scope = await run_in_threadpool(repo.portal_scope, user_id)
+        scope = await run_in_threadpool(identity_scope, user_id)
         auth.cookies(response, result)
         return {
             "status": "ok",
@@ -443,13 +451,13 @@ def create_portal(
 
     @app.get("/api/me")
     def me(scope: PortalAccess):
-        if scope.user.get("password_change_required"):
+        if scope.user.get("password_change_required") or scope.user.get("identity_only"):
             return {
                 "user": {
                     "id": str(scope.user["id"]),
                     "display_name": scope.user["display_name"],
                     "role": scope.user["role"],
-                    "password_change_required": True,
+                    "password_change_required": bool(scope.user.get("password_change_required")),
                 },
                 "departments": [],
                 "sales_dates": [],
