@@ -257,7 +257,14 @@ def test_precommitted_gate_concurrent_profile_edit_and_replay(employees):
     secret = result["temporary_password"]
     assert result["revision"] == 2 and passwords == [secret] and len(secret) >= 20
     assert store.repo.portal_scope(target).user["password_change_required"]
-    assert secret not in repr(store.catalog())
+    # The directory joins these two records. No external deposit schema is needed.
+    directory_record = db.execute(
+        "SELECT w.*,i.email FROM chaika.web_users w JOIN chaika.portal_identities i "
+        "USING (id) WHERE w.id=%s",
+        (target,),
+    ).fetchone()
+    assert directory_record["email"] == f"{target}@example.invalid"
+    assert secret not in repr(directory_record)
     entries = db.execute(
         "SELECT * FROM chaika.portal_admin_audit WHERE actor_id=%s ORDER BY id", (owner,)
     ).fetchall()
@@ -400,3 +407,55 @@ def test_actor_and_target_permissions_rechecked_at_write(employees, change, who)
     assert denied.value.status_code == 403
     assert employee(db, target)["revision"] == 1
     assert reset.latest_reset(db, target) is None
+
+
+def test_employee_login_and_mandatory_change_after_reset(employees):
+    db, store, owner, target = employees
+    email = f"{target}@example.invalid"
+    previous, private = "Old-synthetic-password", "New-synthetic-password"
+    current = previous
+
+    def auth(request):
+        nonlocal current
+        identity = {"id": str(target), "email": email}
+        if request.method == "POST" and request.url.path.endswith("/token"):
+            if json.loads(request.content) != {"email": email, "password": current}:
+                return httpx.Response(400)
+            return httpx.Response(200, json={"access_token": "employee", "refresh_token": "r"})
+        if request.method == "PUT":
+            assert request.url.path in (f"/auth/v1/admin/users/{target}", "/auth/v1/user")
+            current = json.loads(request.content)["password"]
+        return httpx.Response(200, json=identity)
+
+    credential = reset.issue(store, owner, target, 1, WEB, transport=httpx.MockTransport(auth))
+    temporary = credential["temporary_password"]
+    app = create_portal(
+        Settings(_env_file=None),
+        WEB,
+        repository=store.repo,
+        auth_transport=httpx.MockTransport(auth),
+    )
+    with TestClient(app, base_url=WEB.origin) as client:
+
+        def login(password):
+            return client.post(
+                "/api/auth/login", headers=ORIGIN, json={"email": email, "password": password}
+            )
+
+        assert login(previous).status_code == 401
+        assert login(temporary).json()["password_change_required"]
+        assert client.get("/api/me").json()["sections"] == []
+        denied = client.get("/api/documents/waybill")
+        assert (
+            denied.status_code == 403
+            and denied.json()["detail"]["code"] == "password_change_required"
+        )
+        changed = client.post(
+            "/api/profile/password",
+            headers=ORIGIN,
+            json={"current_password": temporary, "new_password": private},
+        )
+        assert changed.status_code == 200
+        assert login(temporary).status_code == 401
+        assert not login(private).json()["password_change_required"]
+        assert employee(db, target)["sections"] == ["transfers"]
