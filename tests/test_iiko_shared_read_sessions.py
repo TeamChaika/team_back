@@ -130,6 +130,7 @@ def test_hourly_validation_keeps_token_except_proven_401(monkeypatch, tmp_path, 
             return httpx.Response(200, text=TOKEN)
         assert path == "serverType"
         assert request.headers["cookie"] == f"key={TOKEN}"
+        assert request.headers["accept"] == "application/json"
         probes += 1
         if probe_status == "timeout":
             raise httpx.ReadTimeout("secret", request=request)
@@ -159,6 +160,44 @@ def test_hourly_validation_keeps_token_except_proven_401(monkeypatch, tmp_path, 
             assert list(tmp_path.iterdir()) == []
         finally:
             await service.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_renewal_during_a_read_does_not_postpone_the_hourly_probe(monkeypatch, tmp_path):
+    now = [20.0]
+    monkeypatch.setattr("app.services.iiko_auth.monotonic", lambda: now[0])
+    expired = True
+
+    def upstream(req):
+        nonlocal expired
+        if req.url.path.endswith(("auth", "logout")):
+            return httpx.Response(200, text=TOKEN)
+        if expired:
+            expired = False
+            return httpx.Response(401)
+        if req.headers["accept"] == "application/json":
+            return httpx.Response(200, json="REPLICATED_RMS")
+        return httpx.Response(200, text="<serverType>REPLICATED_RMS</serverType>")
+
+    async def scenario():
+        config = settings()
+        auth = IikoAuthService(config, IikoClient(config, httpx.MockTransport(upstream)))
+        try:
+            await auth.authenticate()
+            now[0] += 3599
+            await auth.download_server_type(tmp_path / "type")
+            assert not auth.validation_due()
+            now[0] += 1
+            assert await auth.validate_active_session()
+            assert auth.read_activity() == {"logins": 2, "reads": 1, "probes": 1}
+            assert not auth.validation_due()
+            await auth.logout()
+            now[0] += 7200
+            await auth.authenticate()
+            assert not auth.validation_due()
+        finally:
+            await auth.aclose()
 
     asyncio.run(scenario())
 

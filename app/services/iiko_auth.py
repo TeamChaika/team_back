@@ -120,7 +120,9 @@ class IikoAuthService:
             try:
                 self._token = await self._client.authenticate()
                 self._read_activity["logins"] += 1
-                self._last_validation = monotonic()
+                # A 401 during ordinary reads must not keep moving the check forward.
+                if self._last_validation is None:
+                    self._last_validation = monotonic()
             except IikoError as exc:
                 if exc.outcome_unknown:
                     self._quarantine(exc.code)
@@ -425,6 +427,7 @@ class IikoAuthService:
             self._quarantine("logout_cancelled")
             raise
         self._token = None
+        self._last_validation = None
         self._unknown = False
         self._quarantine_details = None
         return self.status()
