@@ -77,16 +77,20 @@ def sync_documents(db, job, slot, start, end, settings, api, root, stop):
             raise SyncError("scheduled_sync_interrupted")
         if not resources:
             continue
-        # Keep the shared source lock for just one day, including its read cleanup.
-        reports = synchronize_histories(
-            settings,
-            api,
-            day,
-            day,
-            [HistoryRequest(r, root / f"{day}-{r}.json") for r in resources],
-            stop,
-            isolate_day=True,
-        )
+        # A live report can briefly hold the shared lock between two dates.
+        # Contention precedes any export. Never repeat a request of unknown outcome.
+        requests = [HistoryRequest(r, root / f"{day}-{r}.json") for r in resources]
+        for attempt in range(5):
+            try:
+                reports = synchronize_histories(
+                    settings, api, day, day, requests, stop, isolate_day=True
+                )
+                break
+            except SyncError as error:
+                if str(error) != "sync_already_running" or attempt == 4:
+                    raise
+                if stop.wait(2**attempt):
+                    raise SyncError("scheduled_sync_interrupted") from None
         waiting.extend(checkpoint(db, job, slot, day, resources, reports))
     if waiting:
         retry_at, code = min(waiting)

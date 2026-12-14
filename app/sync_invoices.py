@@ -292,6 +292,10 @@ def fetch_day(client: httpx.Client, day: date, stop: Event, resource: str = RESO
                 "iiko_outgoing_invalid_response",
                 "iiko_transfers_invalid_response",
                 "iiko_transfers_export_failed",
+                "iiko_invoices_too_large",
+                "iiko_outgoing_too_large",
+                "iiko_writeoffs_too_large",
+                "iiko_transfers_too_large",
             }:
                 raise DayReadError(upstream_code)
         except httpx.TransportError:

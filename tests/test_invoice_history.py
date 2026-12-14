@@ -268,9 +268,16 @@ def test_scheduled_day_isolates_export_and_finishes_session(db, source, tmp_path
     ).fetchone() == ("failed", "iiko_writeoffs_http_409")
 
 
-def test_upstream_conflict_skips_immediate_retries():
+@pytest.mark.parametrize(
+    "code,expected",
+    [
+        ("iiko_document_http_409", "iiko_writeoffs_http_409"),
+        ("iiko_writeoffs_too_large", "iiko_writeoffs_too_large"),
+    ],
+)
+def test_upstream_conflict_skips_immediate_retries(code, expected):
     def handle(request):
-        return httpx.Response(502, json={"error": {"code": "iiko_document_http_409"}})
+        return httpx.Response(502, json={"error": {"code": code}})
 
     stop = Event()
     stop.wait = lambda timeout: pytest.fail("conflicts must wait for the next scheduled retry")
@@ -278,7 +285,7 @@ def test_upstream_conflict_skips_immediate_retries():
         httpx.Client(
             base_url="http://127.0.0.1:8010", transport=httpx.MockTransport(handle)
         ) as client,
-        pytest.raises(SyncError, match="iiko_writeoffs_http_409"),
+        pytest.raises(SyncError, match=expected),
     ):
         history.fetch_day(client, START, stop, "writeoffs")
 

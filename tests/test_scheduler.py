@@ -80,6 +80,31 @@ def test_document_batch_prepares_once_after_all_days(monkeypatch, tmp_path, job_
     assert prepared_after == [expected_days]
 
 
+def test_document_lock_contention_retries_same_day_without_replaying_previous(
+    monkeypatch, tmp_path
+):
+    from app import sync_invoices
+    from app.services import sync_jobs
+
+    calls, waits = [], []
+    stop = Event()
+    monkeypatch.setattr(stop, "wait", lambda seconds: waits.append(seconds))
+    monkeypatch.setattr(sync_jobs, "ROOT", tmp_path)
+    monkeypatch.setattr(scheduler, "prepare_purchase_impact", lambda *_: None)
+
+    def capture(*args, **kwargs):
+        calls.append(args[2])
+        if len(calls) == 2:
+            raise scheduler.SyncError("sync_already_running")
+        return [{"status": "succeeded"} for request in args[4]]
+
+    monkeypatch.setattr(sync_invoices, "synchronize_histories", capture)
+    slot = datetime.now(scheduler.ZONE)
+    scheduler.run_job(scheduler.Job("documents", "Docs"), slot, None, stop)
+    assert calls == [slot.date() - timedelta(days=1), slot.date(), slot.date()]
+    assert waits == [1]
+
+
 def test_prepares_after_partial_batch_even_on_global_failure(monkeypatch, tmp_path):
     from app import sync_invoices
     from app.services import sync_jobs
