@@ -13,6 +13,7 @@ import httpx
 import psycopg
 
 from app.core.config import BACKEND_DIR, Settings
+from app.document_schedule import DocumentRetry, sync_documents
 from app.sync_references import SyncError
 from app.web.coverage import ZONE
 
@@ -122,10 +123,9 @@ class CaptureStop:
         self.local.set()
 
 
-def run_job(job, slot, settings, stop, *, namespace="scheduled"):
+def run_job(job, slot, settings, stop, *, namespace="scheduled", progress_db=None):
     # All existing loaders take the same database advisory lock and release iiko tokens.
     from app.services.sync_jobs import ROOT
-    from app.sync_invoices import HistoryRequest, synchronize_histories
 
     day = slot.astimezone(ZONE).date()
     yesterday = day - timedelta(days=1)
@@ -166,27 +166,12 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled"):
         synchronize_filters(settings, stop)
     elif job.key in {"documents", "document_history"}:
         start = day - timedelta(days=59) if job.key == "document_history" else yesterday
-        # Release the source lock between days so live reports can run too.
-        for offset in range((day - start).days + 1):
-            if stop.is_set():
-                raise SyncError("scheduled_sync_interrupted")
-            target = start + timedelta(days=offset)
-            synchronize_histories(
-                settings,
-                API,
-                target,
-                target,
-                [
-                    HistoryRequest(resource, root / f"{target}-{resource}.json")
-                    for resource in (
-                        "incoming_invoices",
-                        "writeoffs",
-                        "outgoing_invoices",
-                        "transfers",
-                    )
-                ],
-                stop,
-            )
+        try:
+            sync_documents(progress_db, job.key, slot, start, day, settings, API, root, stop)
+        finally:
+            # An unrelated export can fail after new receipts have already committed.
+            prepare_purchase_impact(settings, stop)
+        return
     elif job.key == "events":
         from app.sync_event_history import synchronize_history
 
@@ -249,7 +234,7 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled"):
         prepare_purchase_impact(settings, stop)
 
 
-def run_due(db, settings, stop, *, now=None, execute=run_job, manual=False):
+def run_due(db, settings, stop, *, now=None, execute=None, manual=False):
     from app.manual_sync import job_lock, run_one
 
     now = now or datetime.now(UTC)
@@ -285,7 +270,10 @@ def run_due(db, settings, stop, *, now=None, execute=run_job, manual=False):
                 (job.key, slot),
             )
         try:
-            execute(job, slot, settings, stop)
+            if execute is None:
+                run_job(job, slot, settings, stop, progress_db=db)
+            else:
+                execute(job, slot, settings, stop)
         except Exception as error:
             from app.sync_sales_history import error_code
 
@@ -293,8 +281,8 @@ def run_due(db, settings, stop, *, now=None, execute=run_job, manual=False):
             db.execute(
                 "UPDATE chaika.scheduled_sync_runs SET status='failed',"
                 "finished_at=now(),error_code=%s,"
-                "next_retry_at=now()+interval '5 minutes' WHERE job=%s AND slot=%s",
-                (code, job.key, slot),
+                "next_retry_at=coalesce(%s,now()+interval '5 minutes') WHERE job=%s AND slot=%s",
+                (code, error.retry_at if isinstance(error, DocumentRetry) else None, job.key, slot),
             )
             from app.support_background import capture_failure
 

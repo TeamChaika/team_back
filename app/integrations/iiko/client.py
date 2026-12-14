@@ -150,6 +150,20 @@ class IikoClient:
                 ) as response,
             ):
                 if response.status_code != 200:
+                    # Preserve a document rejection across the private collector boundary.
+                    # A 409 on auth/logout has different session semantics.
+                    if response.status_code == 409 and endpoint in {
+                        "documents/export/incomingInvoice",
+                        "documents/export/outgoingInvoice",
+                        "v2/documents/writeoff",
+                        "v2/documents/internalTransfer",
+                    }:
+                        raise IikoError(
+                            "iiko_document_http_409",
+                            "iiko отклонила чтение документов (HTTP 409). "
+                            "Проверьте доступ к подразделениям за выбранную дату.",
+                            upstream_status_code=409,
+                        )
                     raise IikoError(
                         "iiko_request_rejected",
                         f"iiko отклонил запрос (HTTP {response.status_code}). "

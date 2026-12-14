@@ -19,14 +19,23 @@ from app.purchase_receipt_matching import (
     routing_ctes,
 )
 
-ALGORITHM_VERSION = 1
+ALGORITHM_VERSION = 2
+
+# The matcher already identified the supplier invoice and its outgoing document.
+# Compare their reference fields by identity on stale reads, without rebuilding
+# the possible matches, allocations and budgets in an HTTP request.
+ROUTE_SIGNATURE = """sha256(convert_to(jsonb_build_array(
+    e.supplier_id, supplier.name, e.document_number, e.details->>'incoming_document_number',
+    e.details->>'invoice', e.details->>'transport_invoice_number', outgoing.details->>'comment'
+)::text, 'UTF8'))"""
 
 
 def source_revision(db):
     """Publication tokens, including partially completed history in both directions.
 
-    Failed/running jobs without committed checkpoints do not invalidate data. Reference,
-    dictionary and product publications own the directories consulted by the matcher.
+    Failed/running jobs without committed checkpoints do not invalidate data. The
+    inventory job also runs independent writeoff and transfer histories. Neither
+    publishes invoices or the directories consulted by the matcher.
     """
     row = db.execute(
         "SELECT count(*) FILTER (WHERE status='succeeded') AS count,"
@@ -34,7 +43,9 @@ def source_revision(db):
         "md5(string_agg(id::text||':'||(counts->>'last_snapshot_id'),',' ORDER BY id) "
         "FILTER (WHERE counts->>'resource' IN ('incoming_invoices','outgoing_invoices'))) "
         "AS checkpoints FROM chaika.sync_runs "
-        "WHERE job IN ('inventory','references','dictionaries','products')"
+        "WHERE job IN ('inventory','references','dictionaries','products') "
+        "AND (job<>'inventory' OR coalesce(counts->>'resource','') "
+        "NOT IN ('writeoffs','transfers'))"
     ).fetchone()
     return dict(
         version=ALGORITHM_VERSION,
@@ -68,7 +79,11 @@ def publish_prepared(db, revision, *, stop=None):
         ]
         db.execute("SET LOCAL enable_nestloop=off")
         db.execute(
-            "INSERT INTO chaika.purchase_receipts_prepared_lines "
+            "INSERT INTO chaika.purchase_receipts_prepared_lines ("
+            "generation_id,document_id,num,num_occurrence,product_id,amount_unit_id,"
+            "store_id,amount,sum,price,date,supplier_id,receipt_route,required_store_ids,"
+            "has_unknown_store,origin_store_ids,origin_unknown_store,via_id,document_number,"
+            "last_seen_at,origin_id,outgoing_id,route_signature) "
             "WITH warehouse AS (SELECT id FROM chaika.stores WHERE source_id='primary'), "
             + matcher
             + ", signatures AS MATERIALIZED ("
@@ -79,14 +94,19 @@ def publish_prepared(db, revision, *, stop=None):
             "FROM " + JOIN + " WHERE t.source_id='primary' AND i.present_in_latest "
             "GROUP BY t.id), evidence AS ("
             "SELECT id AS doc,supplier_id,'direct'::text AS route,NULL::uuid AS origin,"
-            "NULL::uuid AS via_id FROM external_headers UNION ALL "
-            "SELECT r.doc,e.supplier_id,'via_procurement',r.origin,r.via_id FROM routed r "
-            "JOIN external_headers e ON e.id=r.origin WHERE r.reason IS NULL "
-            "AND r.origin IS NOT NULL) "
+            "NULL::uuid AS via_id,NULL::uuid AS outgoing,NULL::bytea AS signature "
+            "FROM external_headers UNION ALL SELECT r.doc,e.supplier_id,'via_procurement',"
+            "r.origin,r.via_id,r.outgoing," + ROUTE_SIGNATURE + " FROM routed r "
+            "JOIN external_headers e ON e.id=r.origin "
+            "JOIN chaika.counteragents supplier ON (supplier.source_id,supplier.id)="
+            "(e.source_id,e.supplier_id) JOIN chaika.outgoing_invoices outgoing ON "
+            "(outgoing.source_id,outgoing.id)=(e.source_id,r.outgoing) "
+            "WHERE r.reason IS NULL AND r.origin IS NOT NULL) "
             "SELECT %s,t.id,i.num,i.num_occurrence,i.product_id,i.amount_unit_id,"
             "coalesce(i.store_id,t.default_store_id),i.amount,i.sum,i.price," + STAMP + ","
             "e.supplier_id,e.route,s.stores,s.unknown,coalesce(o.stores,'{}'::uuid[]),"
-            "coalesce(o.unknown,false),e.via_id FROM " + JOIN + " JOIN evidence e ON e.doc=t.id "
+            "coalesce(o.unknown,false),e.via_id,t.document_number,t.last_seen_at,"
+            "e.origin,e.outgoing,e.signature FROM " + JOIN + " JOIN evidence e ON e.doc=t.id "
             "JOIN signatures s ON s.id=t.id LEFT JOIN signatures o ON o.id=e.origin "
             "WHERE " + ELIGIBLE,
             (PROCUREMENT_GROUP, generation),

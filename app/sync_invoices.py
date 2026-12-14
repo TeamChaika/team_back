@@ -36,6 +36,10 @@ from app.transfer_storage import publish_transfers
 RESOURCE = "incoming_invoices"
 
 
+class DayReadError(SyncError):
+    """A rejected export. Other resources and dates can still be read."""
+
+
 @dataclass(frozen=True)
 class HistoryRequest:
     resource: str
@@ -280,6 +284,8 @@ def fetch_day(client: httpx.Client, day: date, stop: Event, resource: str = RESO
                 upstream_code = failure.get("error", {}).get("code")
             except (ValueError, AttributeError):
                 upstream_code = None
+            if upstream_code == "iiko_document_http_409":
+                raise DayReadError(f"iiko_{resource}_http_409")
             if upstream_code in {
                 "iiko_invoices_invalid_response",
                 "iiko_writeoffs_invalid_response",
@@ -287,7 +293,7 @@ def fetch_day(client: httpx.Client, day: date, stop: Event, resource: str = RESO
                 "iiko_transfers_invalid_response",
                 "iiko_transfers_export_failed",
             }:
-                code, retryable = upstream_code, False
+                raise DayReadError(upstream_code)
         except httpx.TransportError:
             code, retryable = "invoice_history_api_unavailable", True
         if not retryable or attempt == 2:
@@ -309,6 +315,7 @@ def synchronize_histories(
     stop: Event | None = None,
     *,
     on_ready: Callable[[], None] | None = None,
+    isolate_day: bool = False,
 ) -> list[dict]:
     """Round-robin days under one lock and one shared iiko session."""
     stop = stop if stop is not None else Event()
@@ -316,6 +323,7 @@ def synchronize_histories(
     source = configured_sources(settings)[0]
     if (
         not requests
+        or (isolate_day and start != end)
         or len({job.resource for job in requests}) != len(requests)
         or len({job.output.resolve() for job in requests}) != len(requests)
     ):
@@ -366,21 +374,31 @@ def synchronize_histories(
                 run_id, progress = prepare_run(db, source, start, end, job.resume, job.resource)
                 jobs.append((job, run_id, progress))
         failure, touched = None, False
+        rejected = {}
         completion = ReadCompletion(True, None, False)
         try:
             if on_ready is not None:
                 on_ready()
             for job, run_id, progress in jobs:
                 emit(job.output, run_id, "running", progress, mirror=job.mirror)
-            while any(date.fromisoformat(state["next_date"]) <= end for _, _, state in jobs):
+            while any(
+                run_id not in rejected and date.fromisoformat(state["next_date"]) <= end
+                for _, run_id, state in jobs
+            ):
                 for job, run_id, progress in jobs:
                     day = date.fromisoformat(progress["next_date"])
-                    if day > end:
+                    if day > end or run_id in rejected:
                         continue
                     if stop.is_set():
                         raise SyncError("invoice_history_interrupted")
                     touched = True
-                    result = fetch_day(client, day, stop, job.resource)
+                    try:
+                        result = fetch_day(client, day, stop, job.resource)
+                    except DayReadError as error:
+                        if not isolate_day:
+                            raise
+                        rejected[run_id] = str(error)
+                        continue
                     snapshot = capture_inventory(settings, source, job.resource, result, day)
                     progress.update(commit_day(db, run_id, progress, snapshot))
                     status = "succeeded" if day == end else "running"
@@ -408,10 +426,10 @@ def synchronize_histories(
             incomplete = date.fromisoformat(progress["next_date"]) <= end
             status = (
                 "failed"
-                if failure and (incomplete or not completion.completion_ok)
+                if run_id in rejected or (failure and (incomplete or not completion.completion_ok))
                 else "succeeded"
             )
-            job_code = code if status == "failed" else None
+            job_code = rejected.get(run_id, code) if status == "failed" else None
             try:
                 db.execute(
                     "UPDATE chaika.sync_runs SET status=%s,finished_at=coalesce(finished_at,now()),"
@@ -432,7 +450,7 @@ def synchronize_histories(
                     **completion.as_counts(),
                 )
             )
-        if failure or any(report["status"] == "failed" for report in reports):
+        if code is not None:
             raise SyncError(code) from None
         return reports
 

@@ -224,6 +224,65 @@ def test_failure_logout_and_resume_skip_completed_day(db, source, tmp_path, monk
     assert output.stat().st_mode & 0o777 == 0o600
 
 
+def test_scheduled_day_isolates_export_and_finishes_session(db, source, tmp_path, monkeypatch):
+    seen = []
+    client_factory = httpx.Client
+
+    def handle(request):
+        path = request.url.path.split("/")[-1]
+        seen.append(path)
+        if path == "connections":
+            return httpx.Response(
+                200, json={"items": [{"connection_id": "primary", "base_url": source.base_url}]}
+            )
+        if path == "logout":
+            return httpx.Response(200, json={"state": "logged_out"})
+        if path == "writeoffs":
+            return httpx.Response(502, json={"error": {"code": "iiko_document_http_409"}})
+        assert path == "incoming-invoices"
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(history.psycopg, "connect", lambda *a, **k: nullcontext(db))
+    monkeypatch.setattr(history, "configured_sources", lambda settings: [source])
+    monkeypatch.setattr(
+        history.httpx,
+        "Client",
+        lambda **kw: client_factory(**kw, transport=httpx.MockTransport(handle)),
+    )
+    monkeypatch.setattr(history, "capture_inventory", lambda *a: snapshot(tmp_path, source, START))
+    results = history.synchronize_histories(
+        config(database_url="unused"),
+        "http://127.0.0.1:8010",
+        START,
+        START,
+        [history.HistoryRequest(r, tmp_path / r) for r in ("writeoffs", "incoming_invoices")],
+        isolate_day=True,
+    )
+    assert seen == ["connections", "writeoffs", "incoming-invoices", "logout"]
+    assert [r["status"] for r in results] == ["failed", "succeeded"]
+    assert all(r["completion_ok"] for r in results)
+    assert results[0]["counts"]["completed_days"] == 0
+    assert results[1]["counts"]["completed_days"] == 1
+    assert db.execute(
+        "SELECT status, error_code FROM chaika.sync_runs WHERE id=%s", (results[0]["run_id"],)
+    ).fetchone() == ("failed", "iiko_writeoffs_http_409")
+
+
+def test_upstream_conflict_skips_immediate_retries():
+    def handle(request):
+        return httpx.Response(502, json={"error": {"code": "iiko_document_http_409"}})
+
+    stop = Event()
+    stop.wait = lambda timeout: pytest.fail("conflicts must wait for the next scheduled retry")
+    with (
+        httpx.Client(
+            base_url="http://127.0.0.1:8010", transport=httpx.MockTransport(handle)
+        ) as client,
+        pytest.raises(SyncError, match="iiko_writeoffs_http_409"),
+    ):
+        history.fetch_day(client, START, stop, "writeoffs")
+
+
 def test_fetch_retries_same_day_and_does_not_skip():
     calls = []
     stop = Event()
