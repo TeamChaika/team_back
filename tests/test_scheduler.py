@@ -60,9 +60,13 @@ def test_document_batch_prepares_once_after_all_days(monkeypatch, tmp_path, job_
 
     monkeypatch.setattr(sync_jobs, "ROOT", tmp_path)
     completed, prepared_after = [], []
-    monkeypatch.setattr(
-        sync_invoices, "synchronize_histories", lambda *args: completed.append(args[2])
-    )
+
+    def capture(settings, api, first, last, requests, stop, *, isolate_day):
+        assert first == last and isolate_day and len(requests) == 4
+        completed.append(first)
+        return [{"status": "succeeded"} for request in requests]
+
+    monkeypatch.setattr(sync_invoices, "synchronize_histories", capture)
     monkeypatch.setattr(
         scheduler, "prepare_purchase_impact", lambda *_: prepared_after.append(len(completed))
     )
@@ -74,6 +78,126 @@ def test_document_batch_prepares_once_after_all_days(monkeypatch, tmp_path, job_
     )
     assert len(completed) == expected_days
     assert prepared_after == [expected_days]
+
+
+def test_document_lock_contention_retries_same_day_without_replaying_previous(
+    monkeypatch, tmp_path
+):
+    from app import sync_invoices
+    from app.services import sync_jobs
+
+    calls, waits = [], []
+    stop = Event()
+    monkeypatch.setattr(stop, "wait", lambda seconds: waits.append(seconds))
+    monkeypatch.setattr(sync_jobs, "ROOT", tmp_path)
+    monkeypatch.setattr(scheduler, "prepare_purchase_impact", lambda *_: None)
+
+    def capture(*args, **kwargs):
+        calls.append(args[2])
+        if len(calls) == 2:
+            raise scheduler.SyncError("sync_already_running")
+        return [{"status": "succeeded"} for request in args[4]]
+
+    monkeypatch.setattr(sync_invoices, "synchronize_histories", capture)
+    slot = datetime.now(scheduler.ZONE)
+    scheduler.run_job(scheduler.Job("documents", "Docs"), slot, None, stop)
+    assert calls == [slot.date() - timedelta(days=1), slot.date(), slot.date()]
+    assert waits == [1]
+
+
+def test_prepares_after_partial_batch_even_on_global_failure(monkeypatch, tmp_path):
+    from app import sync_invoices
+    from app.services import sync_jobs
+
+    calls = []
+    monkeypatch.setattr(sync_jobs, "ROOT", tmp_path)
+
+    def capture(*args, **kwargs):
+        calls.append(args[2])
+        if len(calls) == 2:
+            raise scheduler.SyncError("reference_lock_busy")
+        return [{"status": "succeeded"} for request in args[4]]
+
+    monkeypatch.setattr(sync_invoices, "synchronize_histories", capture)
+    monkeypatch.setattr(scheduler, "prepare_purchase_impact", lambda *_: calls.append("prices"))
+    with pytest.raises(scheduler.SyncError, match="reference_lock_busy"):
+        scheduler.run_job(scheduler.Job("documents", "Docs"), datetime.now(UTC), None, Event())
+    assert len(calls) == 3 and calls[-1] == "prices"
+
+
+def test_document_retry_is_durable_and_only_requests_the_missing_resource(
+    db, monkeypatch, tmp_path
+):
+    from app import sync_invoices
+    from app.services import sync_jobs
+
+    job = scheduler.Job("document_history", "History", 3)
+    monkeypatch.setattr(scheduler, "JOBS", (job,))
+    monkeypatch.setattr(sync_jobs, "ROOT", tmp_path)
+    now = datetime.now(UTC)
+    slot = job.slot(now)
+    first = slot.date() - timedelta(days=59)
+    calls, prepared = [], []
+
+    def capture(settings, api, day, end, requests, stop, *, isolate_day):
+        calls.append((day, [r.resource for r in requests]))
+        return [
+            {"status": "failed", "error_code": "iiko_writeoffs_http_409"}
+            if len(calls) == 1 and r.resource == "writeoffs"
+            else {"status": "succeeded"}
+            for r in requests
+        ]
+
+    monkeypatch.setattr(sync_invoices, "synchronize_histories", capture)
+    monkeypatch.setattr(
+        scheduler, "prepare_purchase_impact", lambda *_: prepared.append(len(calls))
+    )
+    scheduler.run_due(db, None, Event(), now=now)
+    assert len(calls) == 60 and prepared == [60]
+    assert calls[-1][0] == slot.date()
+    status, code, retry = db.execute(
+        "SELECT status,error_code,next_retry_at FROM chaika.scheduled_sync_runs"
+    ).fetchone()
+    assert status == "failed" and code == "iiko_writeoffs_http_409"
+    assert retry > now + timedelta(hours=5)
+    scheduler.run_due(db, None, Event(), now=now)
+    assert len(calls) == 60
+    db.execute("UPDATE chaika.scheduled_sync_runs SET next_retry_at=now()-interval '1 hour'")
+    db.execute(
+        "UPDATE chaika.document_sync_progress SET next_retry_at=now()-interval '1 hour' "
+        "WHERE error_code IS NOT NULL"
+    )
+    scheduler.run_due(db, None, Event(), now=now)
+    assert calls[60:] == [(first, ["writeoffs"])]
+    assert db.execute("SELECT status FROM chaika.scheduled_sync_runs").fetchone()[0] == "succeeded"
+    assert not db.execute(
+        "SELECT 1 FROM chaika.document_sync_progress WHERE error_code IS NOT NULL"
+    ).fetchone()
+
+
+def test_unresolved_export_is_retried_even_after_rolling_out_of_the_window(db):
+    from app.document_schedule import checkpoint, plan
+
+    slot = datetime.now(UTC)
+    day = slot.date() - timedelta(days=59)
+    checkpoint(
+        db,
+        "document_history",
+        slot,
+        day,
+        ["incoming_invoices", "writeoffs"],
+        [{"status": "succeeded"}, {"status": "failed", "error_code": "iiko_writeoffs_http_409"}],
+    )
+    tomorrow = slot + timedelta(days=1)
+    start = day + timedelta(days=1)
+    days, waiting = plan(db, "document_history", tomorrow, start, tomorrow.date())
+    assert len(days) == 60 and day not in days and len(waiting) == 1
+    db.execute(
+        "UPDATE chaika.document_sync_progress SET next_retry_at=now()-interval '1 hour' "
+        "WHERE error_code IS NOT NULL"
+    )
+    days, waiting = plan(db, "document_history", tomorrow, start, tomorrow.date())
+    assert days[day] == ["writeoffs"] and not waiting
 
 
 def test_preparation_failure_keeps_source_sync_success_but_retry_job_fails(monkeypatch, caplog):

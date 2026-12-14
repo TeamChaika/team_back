@@ -1,7 +1,7 @@
 """Compare product receipts across the accessible network, preserving invoice evidence."""
 
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, localcontext
 from heapq import nlargest
 from operator import itemgetter
@@ -162,36 +162,49 @@ def read_purchase_prices(
     Recency limits the list's latest receipts, never the comparison history.
     """
     join_sql, fields_sql, linked_sql = JOIN, FIELDS, LINKED
+    stamp_sql, store_sql = STAMP, "coalesce(i.store_id,t.default_store_id)"
+    clauses = [ELIGIBLE, "(" + spec["guard"] + ")"]
+    params = list(spec["params"])
     receipt_prepared = None
-    source_params = []
+    excluded_products = household_product_ids(db) if exclude_household else None
     if kind == "receipts":
+        linked_sql = "false"
         if require_prepared:
             from app.web.purchase_receipts_prepared import prepared_queries
 
-            receipt_prepared = prepared_queries(db, scope)
+            receipt_prepared = prepared_queries(
+                db, scope, spec, excluded_products, detail=selection is not None
+            )
             if receipt_prepared is None:
                 raise ValueError("receipt_preparation_pending")
-        source_sql, source_params = (
-            receipt_prepared[0] if receipt_prepared else receipt_lines_query(scope, spec)
-        )
-        join_sql = (
-            "(" + source_sql + ") i JOIN chaika.incoming_invoices t "
-            "ON (t.source_id,t.id)=(i.source_id,i.document_id)"
-        )
-        linked_sql = "false"
-        fields_sql = (
-            FIELDS.replace("t.supplier_id", "i.supplier_id").replace(LINKED, "false")
-            + ",i.receipt_route"
-        )
+            source_sql, source_params = receipt_prepared.lines
+            join_sql = "(" + source_sql + ") i"
+            # The prepared query owns both snapshot and current authorization.
+            # Use only its receipt evidence, including the original header.
+            fields_sql = (
+                "i.product_id,i.store_id,i.amount_unit_id AS unit_id,i.date,i.document_id,"
+                "i.document_number,i.supplier_id,i.num,i.num_occurrence,i.amount,i.sum,i.price,"
+                "i.last_seen_at,false AS linked,i.receipt_route"
+            )
+            stamp_sql, store_sql = "i.date", "i.store_id"
+            clauses, params = [], list(source_params)
+        else:
+            source_sql, source_params = receipt_lines_query(scope, spec)
+            join_sql = (
+                "(" + source_sql + ") i JOIN chaika.incoming_invoices t "
+                "ON (t.source_id,t.id)=(i.source_id,i.document_id)"
+            )
+            fields_sql = (
+                FIELDS.replace("t.supplier_id", "i.supplier_id").replace(LINKED, "false")
+                + ",i.receipt_route"
+            )
+            params = [*source_params, *params]
     today = as_of or datetime.now(ZONE).date()
     recent_since = recent_start(today, recent_period)
-    clauses = [ELIGIBLE, "(" + spec["guard"] + ")"]
-    params = [*source_params, *spec["params"]]
     if kind not in {"all", "receipts"}:
         clauses.append(linked_sql + "=%s")
         params.append(kind == "linked")
-    excluded_products = household_product_ids(db) if exclude_household else None
-    if exclude_household:
+    if exclude_household and not receipt_prepared:
         clauses.append("NOT (i.product_id=ANY(%s::uuid[]))")
         params.append(excluded_products)
     if selection:
@@ -200,7 +213,7 @@ def read_purchase_prices(
         params.extend([product_id, unit_id, linked])
         # Explicit warehouse detail URLs remain usable; the network UI omits store_id.
         if store_id is not None:
-            clauses.append("coalesce(i.store_id,t.default_store_id)=%s")
+            clauses.append(store_sql + "=%s")
             params.append(store_id)
     where = " AND ".join(clauses)
     stats = dict(observations=0, no_previous=0, invalid=0, unchanged=0, short_history=0)
@@ -209,9 +222,9 @@ def read_purchase_prices(
         ctx.prec = 70
         if selection:
             rows = db.execute(
-                "WITH history AS (SELECT " + fields_sql + "," + STAMP + " AS stamp,"
+                "WITH history AS (SELECT " + fields_sql + "," + stamp_sql + " AS stamp,"
                 "dense_rank() OVER (ORDER BY "
-                + STAMP
+                + stamp_sql
                 + " DESC) AS position FROM "
                 + join_sql
                 + " WHERE "
@@ -238,14 +251,7 @@ def read_purchase_prices(
                 else prepared_receipts_query(db, scope, kind, excluded_products)
             )
             if receipt_prepared:
-                prepared_sql, prepared_params = receipt_prepared[1]
-                if excluded_products is not None:
-                    prepared_sql = (
-                        "SELECT * FROM (" + prepared_sql + ") observations "
-                        "WHERE NOT (product_id=ANY(%s::uuid[]))"
-                    )
-                    prepared_params = [*prepared_params, excluded_products]
-                prepared = prepared_sql, prepared_params
+                prepared = receipt_prepared.observations
             receipts_sql, receipt_params = prepared or (
                 "SELECT i.product_id,NULL::uuid AS store_id,i.amount_unit_id AS unit_id,"
                 + linked_sql
@@ -321,7 +327,7 @@ def read_purchase_prices(
     )
     if top_increases:
         changes = nlargest(TOP_INCREASES, changes, key=itemgetter("percent"))
-    return dict(
+    report = dict(
         kind=kind,
         exclude_household=exclude_household,
         recent_only=recent_only and selection is None,
@@ -336,6 +342,11 @@ def read_purchase_prices(
         rows=changes,
         stats=stats,
     )
+    if not selection and receipt_prepared and receipt_prepared.stale_prepared_at:
+        report["receipts_prepared_at"] = receipt_prepared.stale_prepared_at.astimezone(
+            UTC
+        ).isoformat()
+    return report
 
 
 def enrich(db, scope, changes):

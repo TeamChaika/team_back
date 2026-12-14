@@ -100,6 +100,15 @@ def app(source, directory, settings=None):
     )
 
 
+def test_document_conflict_is_classified_without_returning_upstream_details(tmp_path):
+    source = Source(b"Private department", statuses=[409])
+    with TestClient(app(source, tmp_path)) as client:
+        result = client.get(BASE, params=PARAMS)
+    assert result.status_code == 502
+    assert result.json()["error"]["code"] == "iiko_document_http_409"
+    assert "Private department" not in result.text
+
+
 def test_precision_cost_nulls_statuses_dates_and_revision_are_preserved(tmp_path):
     source = Source(
         body(
