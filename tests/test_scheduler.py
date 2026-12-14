@@ -162,42 +162,54 @@ def test_document_retry_is_durable_and_only_requests_the_missing_resource(
     assert retry > now + timedelta(hours=5)
     scheduler.run_due(db, None, Event(), now=now)
     assert len(calls) == 60
-    db.execute("UPDATE chaika.scheduled_sync_runs SET next_retry_at=now()-interval '1 hour'")
     db.execute(
-        "UPDATE chaika.document_sync_progress SET next_retry_at=now()-interval '1 hour' "
-        "WHERE error_code IS NOT NULL"
+        "UPDATE chaika.scheduled_sync_runs SET next_retry_at=now()-interval '1 hour',"
+        "document_progress=jsonb_set(document_progress,%s,to_jsonb(now()-interval '1 hour'))",
+        ([first.isoformat(), "writeoffs", "retry_at"],),
     )
     scheduler.run_due(db, None, Event(), now=now)
     assert calls[60:] == [(first, ["writeoffs"])]
-    assert db.execute("SELECT status FROM chaika.scheduled_sync_runs").fetchone()[0] == "succeeded"
-    assert not db.execute(
-        "SELECT 1 FROM chaika.document_sync_progress WHERE error_code IS NOT NULL"
+    status, progress = db.execute(
+        "SELECT status,document_progress FROM chaika.scheduled_sync_runs"
     ).fetchone()
+    assert status == "succeeded" and len(progress) == 60
+    assert all(value is None for batch in progress.values() for value in batch.values())
 
 
-def test_unresolved_export_is_retried_even_after_rolling_out_of_the_window(db):
-    from app.document_schedule import checkpoint, plan
+def test_unresolved_export_is_retried_even_after_rolling_out_of_the_window():
+    from app.document_schedule import plan
 
     slot = datetime.now(UTC)
     day = slot.date() - timedelta(days=59)
-    checkpoint(
-        db,
-        "document_history",
-        slot,
-        day,
-        ["incoming_invoices", "writeoffs"],
-        [{"status": "succeeded"}, {"status": "failed", "error_code": "iiko_writeoffs_http_409"}],
-    )
+    retry = slot + timedelta(hours=6)
+    state = {
+        day.isoformat(): {
+            "incoming_invoices": None,
+            "writeoffs": {"code": "iiko_writeoffs_http_409", "retry_at": retry.isoformat()},
+        }
+    }
     tomorrow = slot + timedelta(days=1)
     start = day + timedelta(days=1)
-    days, waiting = plan(db, "document_history", tomorrow, start, tomorrow.date())
+    days, waiting, saved = plan("document_history", start, tomorrow.date(), state, False, slot)
     assert len(days) == 60 and day not in days and len(waiting) == 1
-    db.execute(
-        "UPDATE chaika.document_sync_progress SET next_retry_at=now()-interval '1 hour' "
-        "WHERE error_code IS NOT NULL"
-    )
-    days, waiting = plan(db, "document_history", tomorrow, start, tomorrow.date())
+    assert list(saved[day.isoformat()]) == ["writeoffs"]
+    days, waiting, _ = plan("document_history", start, tomorrow.date(), saved, True, retry)
     assert days[day] == ["writeoffs"] and not waiting
+
+
+def test_interrupted_slot_resumes_and_new_slot_refreshes_complete_dates():
+    from app.document_schedule import RESOURCES, plan
+
+    now = datetime.now(UTC)
+    last = now.date()
+    first = last - timedelta(days=1)
+    state = {first.isoformat(): dict.fromkeys(RESOURCES)}
+    days, waiting, saved = plan("documents", first, last, state, True, now)
+    assert days[first] == [] and days[last] == list(RESOURCES)
+    assert not waiting and saved == state
+    days, waiting, saved = plan("documents", first, last, state, False, now)
+    assert days[first] == days[last] == list(RESOURCES)
+    assert not waiting and not saved
 
 
 def test_preparation_failure_keeps_source_sync_success_but_retry_job_fails(monkeypatch, caplog):

@@ -155,10 +155,11 @@ POS-W10, POS-TERIYAKI и POS-PANORAMA обязательно задать соо
 
 Перед выпуском обновления от 14.12.2026 примените в аналитической базе
 [поля снимка поступлений](../../supabase/migrations/20261214010000_purchase_receipts_snapshot.sql)
-и [журнал загрузки документов](../../supabase/migrations/20261214011000_document_sync_progress.sql).
+и [поле журнала загрузки документов](../../supabase/migrations/20261215000100_scheduled_document_progress.sql).
 После замены приложения проверьте публикацию версии 2 в `chaika.purchase_receipts_prepared`.
-Уточнить отложенные чтения можно по `document_date, resource, error_code, next_retry_at`
-в `chaika.document_sync_progress` с `error_code IS NOT NULL`. При `iiko_writeoffs_http_409`
+Уточнить отложенные чтения можно в `chaika.scheduled_sync_runs.document_progress`
+последнего запуска. У каждой даты и вида документа успешное чтение отмечено JSON null,
+а отложенное содержит `code` и `retry_at`. При `iiko_writeoffs_http_409`
 проверьте доступ учётной записи iiko к подразделениям за указанную дату.
 Обработка очереди только читает документы из iiko.
 При занятой блокировке чтение той же даты откладывается на 1, 2, 4 и 8 секунд.
