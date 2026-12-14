@@ -1,6 +1,8 @@
 """Durable per-export progress for the single scheduler leader."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+
+from psycopg.types.json import Jsonb
 
 from app.sync_references import SyncError
 
@@ -13,65 +15,73 @@ class DocumentRetry(SyncError):
         self.retry_at = retry_at
 
 
-def plan(db, job, slot, start, end):
-    """Keep unfinished history dates even after they leave the 60-day window."""
+def plan(job, start, end, previous, same_slot, now):
+    """Reuse completed reads within the slot and carry unresolved exports forward."""
     days = {start + timedelta(days=i): list(RESOURCES) for i in range((end - start).days + 1)}
-    waiting = []
-    if db is None:
-        return days, waiting
-    # Older hourly dates are covered by the daily sweep.
-    db.execute(
-        "DELETE FROM chaika.document_sync_progress WHERE job=%s AND document_date<%s "
-        "AND (error_code IS NULL OR job='documents')",
-        (job, start),
-    )
-    rows = db.execute(
-        "SELECT document_date,resource,slot,error_code,next_retry_at "
-        "FROM chaika.document_sync_progress WHERE job=%s AND document_date<=%s",
-        (job, end),
-    )
-    now = datetime.now(UTC)
-    for day, resource, previous, code, retry_at in rows:
-        if code and retry_at > now:
-            waiting.append((retry_at, code))
-        elif code and day < start:
-            days.setdefault(day, []).append(resource)
-            continue
-        elif code or previous < slot:
-            continue
-        if day in days:
-            days[day].remove(resource)
-    return days, waiting
+    waiting, progress = [], {}
+    for stamp, results in previous.items():
+        day = date.fromisoformat(stamp)
+        if day > end or (day < start and job == "documents"):
+            continue  # Older hourly dates are covered by the daily sweep.
+        for resource, failure in results.items():
+            if failure is None:
+                if not same_slot or day < start:
+                    continue
+                days[day].remove(resource)
+            else:
+                retry_at = datetime.fromisoformat(failure["retry_at"])
+                if retry_at > now:
+                    waiting.append((retry_at, failure["code"]))
+                    if day >= start:
+                        days[day].remove(resource)
+                elif day < start:
+                    days.setdefault(day, []).append(resource)
+            progress.setdefault(stamp, {})[resource] = failure
+    return days, waiting, progress
 
 
-def checkpoint(db, job, slot, day, resources, reports):
+def checkpoint(db, job, slot, progress, day, resources, reports):
     waiting = []
-    rows = []
+    results = progress.setdefault(day.isoformat(), {})
     for resource, report in zip(resources, reports, strict=True):
-        code = retry_at = None
-        if report["status"] != "succeeded":
+        if report["status"] == "succeeded":
+            results[resource] = None
+        else:
             code = report["error_code"]
             delay = timedelta(hours=6) if code.endswith("_http_409") else timedelta(minutes=5)
             retry_at = datetime.now(UTC) + delay
             waiting.append((retry_at, code))
-        rows.append((job, day, resource, slot, code, retry_at))
+            results[resource] = {"code": code, "retry_at": retry_at.isoformat()}
     if db is not None:
-        with db.transaction(), db.cursor() as cursor:
-            cursor.executemany(
-                "INSERT INTO chaika.document_sync_progress"
-                "(job,document_date,resource,slot,error_code,next_retry_at) "
-                "VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (job,document_date,resource) "
-                "DO UPDATE SET slot=excluded.slot,error_code=excluded.error_code,"
-                "next_retry_at=excluded.next_retry_at",
-                rows,
-            )
+        updated = db.execute(
+            "UPDATE chaika.scheduled_sync_runs SET document_progress=%s "
+            "WHERE job=%s AND slot=%s AND status='running'",
+            (Jsonb(progress), job, slot),
+        )
+        if updated.rowcount != 1:
+            raise SyncError("document_sync_slot_changed")
     return waiting
 
 
 def sync_documents(db, job, slot, start, end, settings, api, root, stop):
     from app.sync_invoices import HistoryRequest, synchronize_histories
 
-    days, waiting = plan(db, job, slot, start, end)
+    prior = None
+    if db is not None:
+        prior = db.execute(
+            "SELECT slot,document_progress FROM chaika.scheduled_sync_runs "
+            "WHERE job=%s AND slot<=%s AND document_progress IS NOT NULL "
+            "ORDER BY slot DESC LIMIT 1",
+            (job, slot),
+        ).fetchone()
+    days, waiting, progress = plan(
+        job,
+        start,
+        end,
+        prior[1] if prior else {},
+        bool(prior and prior[0] == slot),
+        datetime.now(UTC),
+    )
     for day, resources in days.items():
         if stop.is_set():
             raise SyncError("scheduled_sync_interrupted")
@@ -91,7 +101,7 @@ def sync_documents(db, job, slot, start, end, settings, api, root, stop):
                     raise
                 if stop.wait(2**attempt):
                     raise SyncError("scheduled_sync_interrupted") from None
-        waiting.extend(checkpoint(db, job, slot, day, resources, reports))
+        waiting.extend(checkpoint(db, job, slot, progress, day, resources, reports))
     if waiting:
         retry_at, code = min(waiting)
         raise DocumentRetry(code, retry_at)
