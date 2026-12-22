@@ -50,7 +50,7 @@ class Job:
         )
 
 
-JOBS = (
+_STANDARD_JOBS = (
     Job("purchase_impact", "Закупочные цены и недельное влияние", minute=0),
     Job("sales", "Продажи OLAP · вчера", 6, 0),
     Job("low_markup", "Отчёт по наценке · вчера", 9, 0),
@@ -66,6 +66,19 @@ JOBS = (
     Job("money_balances", "Денежные балансы", 7, 0),
     Job("sales_history", "Продажи OLAP · открытые 60 дней", 2, 0),
 )
+
+
+def _schedule():
+    if os.environ.get("RESTCONTROL_RUNTIME_MODE") == "tenant":
+        return _STANDARD_JOBS
+    return (
+        Job("purchase_morning", "Остатки для закупок на 09:00", 9, 0),
+        *_STANDARD_JOBS,
+        Job("purchase_history", "Остатки перед поступлениями", minute=35),
+    )
+
+
+JOBS = _schedule()
 
 PURCHASE_IMPACT_INPUT_JOBS = frozenset(
     (
@@ -134,6 +147,12 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled", progress_db=Non
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     if job.key == "purchase_impact":
         prepare_purchase_impact(settings, stop, strict=True)
+    elif job.key in {"purchase_morning", "purchase_history"}:
+        if os.environ.get("RESTCONTROL_RUNTIME_MODE") == "tenant":
+            raise SyncError("purchase_stock_primary_only")
+        from app.purchase_stock_capture import capture
+
+        capture(settings, stop, day=day if job.key == "purchase_morning" else None)
     elif job.key == "low_markup":
         from app.low_markup_delivery import run_reports
 

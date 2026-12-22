@@ -1,6 +1,7 @@
 """Primary Dashboard's 09:00 Moscow purchase workbooks and durable Telegram receipts."""
 
 import logging
+import os
 from contextlib import contextmanager
 from datetime import UTC, datetime, time, timedelta
 from threading import Thread
@@ -18,11 +19,32 @@ log = logging.getLogger(__name__)
 ZONE = ZoneInfo("Europe/Moscow")
 CUTOFF = time(9)
 LOCK = "chaika:purchase-digest"
+STOCK_GRACE = timedelta(seconds=90)
 
 
 def through_date(now):
     local = now.astimezone(ZONE)
     return local.date() if local.time() >= CUTOFF else local.date() - timedelta(days=1)
+
+
+def _waiting_for_stock(db, targets, now):
+    """Give the concurrent 09:00 iiko read a short head start, never block on a sync."""
+    if (
+        getattr(db, "tenant_runtime", None) is not None
+        or os.environ.get("RESTCONTROL_RUNTIME_MODE") == "tenant"
+    ):
+        return False
+    local = now.astimezone(ZONE)
+    cutoff = datetime.combine(local.date(), CUTOFF, ZONE)
+    if not cutoff <= local < cutoff + STOCK_GRACE:
+        return False
+    if not any(row["business_date"] == local.date() for row in targets):
+        return False
+    return not db.execute(
+        "SELECT 1 FROM chaika.store_balance_reports WHERE source_id='primary' "
+        "AND accounting_timestamp=%s AND last_seen_at>=%s",
+        (cutoff.replace(tzinfo=None), cutoff),
+    ).fetchone()
 
 
 @contextmanager
@@ -159,9 +181,13 @@ def run_reports(settings, day, stop):
             "UPDATE chaika.purchase_digest_deliveries SET state='unknown',"
             "error_code='interrupted',updated_at=now() WHERE state='sending'"
         )
-        targets = _pending(db, min(day, through_date(datetime.now(UTC))))
+        now = datetime.now(UTC)
+        targets = _pending(db, min(day, through_date(now)))
+        waiting = _waiting_for_stock(db, targets, now)
+        if waiting:
+            targets = [row for row in targets if row["business_date"] != through_date(now)]
         if not targets:
-            return
+            return waiting
         config = DocumentSettings()
         token = config.bot_token.get_secret_value()
         identity = bot_id(token) if token else None
@@ -177,12 +203,16 @@ def run_reports(settings, day, stop):
         finally:
             if bot:
                 bot.close()
+        return waiting
 
 
 def _loop(settings, stop):
     while not stop.is_set():
         try:
-            run_reports(settings, through_date(datetime.now(UTC)), stop)
+            if run_reports(settings, through_date(datetime.now(UTC)), stop):
+                # The DB connection and worker lock have both been released.
+                stop.wait(5)
+                continue
         except Exception as exc:
             log.warning("Purchase digest worker failed: %s", type(exc).__name__)
         now = datetime.now(ZONE)

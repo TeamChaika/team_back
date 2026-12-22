@@ -123,6 +123,9 @@ def test_concurrent_first_imports_and_later_correction_preserve_first_pair(invoi
     with psycopg.connect(dsn) as writer, psycopg.connect(dsn) as other:
         for connection in (writer, other):
             connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(name)))
+            # Like the reader, parse date-only test inputs at UTC midnight,
+            # independent of the test machine's PostgreSQL time zone.
+            connection.execute("SET TIME ZONE 'UTC'")
         observe(writer, "incoming", 5, 2, link=25)
         observe(other, "outgoing", 25, 4, link=5)
         writer.commit()
