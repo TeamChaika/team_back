@@ -61,7 +61,7 @@ def digest_db(monkeypatch):
         yield db
 
 
-def test_backdated_receipt_boundary_and_network_average(digest_db):
+def test_backdated_receipt_window_uses_only_available_same_warehouse_history(digest_db):
     venue, other, kitchen, other_store, product, unit, supplier = [UUID(int=i) for i in range(1, 8)]
     db = digest_db
     db.execute(
@@ -94,6 +94,7 @@ def test_backdated_receipt_boundary_and_network_average(digest_db):
     for d in range(1, 8):
         invoice(d, d, f"2026-01-{d:02d}T12:00:00+03", other_store, 1, d * 10)
     invoice(8, 7, "2026-01-07T14:00:00+03", other_store, 2, 50)
+    invoice(12, 6, "2026-01-06T14:00:00+03", kitchen, 5, 135)
     invoice(9, 8, "2026-01-09T09:00:00+03", kitchen, 2, 120)
     invoice(10, 8, "2026-01-09T15:00:00+03", other_store, 4, 400)
     invoice(11, 7, "2026-01-10T09:00:00+03", kitchen, 2, 2000)
@@ -104,7 +105,11 @@ def test_backdated_receipt_boundary_and_network_average(digest_db):
         def value(cell):
             return float(summary.find(f".//{{*}}c[@r='{cell}']/{{*}}v").text)
 
-        assert [value(f"{col}8") for col in "BCDEH"] == [1, 1, 120, 80, 40]
+        # A Jan 7 delivery imported exactly at the Jan 10 cutoff first
+        # participates in the next report. The sibling restaurant never does.
+        assert [value(f"{col}8") for col in "BCDEH"] == [1, 1, 120, 1, 66]
+        sheet = ET.fromstring(book.read("xl/worksheets/sheet2.xml"))
+        assert float(sheet.find(".//{*}c[@r='E6']/{*}v").text) == 27
     db.execute(
         "UPDATE operation_settings SET settings=%s",
         (
@@ -222,15 +227,18 @@ def get_report(db, venue=VENUE, day=11):
     return digest.build_report(db, venue, date(2026, 1, day))
 
 
-def test_routed_split_companies_and_direct_receipt_use_external_history(routed):
+def test_routed_and_direct_receipts_share_only_the_receiving_warehouse_history(routed):
     for day in range(1, 7):
         receipt(routed, day, BAR, day, 1, 100)
     same_ref = {"incoming_document_number": "A-12"}
     origin = receipt(routed, 30, WHOLESALER, 8, 5, 750, details=same_ref)
     second = receipt(routed, 31, TRADER, 8, 2, 400, details=same_ref)
-    # An unlinked invoice from another internal warehouse is not an external purchase.
-    receipt(routed, 29, KITCHEN, 7, 1, 3333, supplier=warehouse_agent(TRADER))
-    # These newer external receipts are not prior history for the Jan 8 procurement.
+    # All three Jan 10 deliveries have the same strictly earlier Jan 9 benchmark,
+    # even if the supplier delivered the original invoice to the company on Jan 8.
+    receipt(routed, 26, KITCHEN, 3, 5, 3000)
+    receipt(routed, 27, KITCHEN, 9, 2, 80)
+    receipt(routed, 28, KITCHEN, 9, 3, 320)
+    receipt(routed, 29, KITCHEN, 9, 1, 3333, supplier=warehouse_agent(TRADER))
     receipt(routed, 32, BAR, 9, 1, 900)
     receipt(routed, 33, KITCHEN, 10, 1, 220)
     transfer(routed, 40, WHOLESALER, KITCHEN, 2, 300)
@@ -248,18 +256,96 @@ def test_routed_split_companies_and_direct_receipt_use_external_history(routed):
         "30",
     )
     assert (rows["42"]["via"], rows["42"]["origin_doc"]) == ("ИП Вторая компания", str(second))
-    for number in ("40", "42"):
+    for number in ("33", "40", "42"):
         row = rows[number]
         assert (row["supplier"], row["store"]) == ("Условный поставщик", "Кухня")
-        assert Decimal(row["prev_qty"]) == 6 and Decimal(row["prev_cost"]) == 600
+        assert row["prev_date"] == "2026-01-09T09:00:00"
+        assert row["prev_count"] == 2 and row["prev_price"] == Decimal("80")
+        assert Decimal(row["prev_qty"]) == 5 and Decimal(row["prev_cost"]) == 400
+        assert (row["pid"], row["uid"], row["store_id"]) == tuple(
+            map(str, (PRODUCT, UNIT, KITCHEN))
+        )
     assert Decimal(rows["40"]["qty"]) == 2 and Decimal(rows["40"]["cost"]) == 300
-    assert (Decimal(rows["33"]["prev_qty"]), Decimal(rows["33"]["prev_cost"])) == (12, 2450)
+    assert rows["40"]["lot_delta"] == 140
     # Across the two stores the accepted quantities equal the original five.
     sibling = get_report(routed, SIBLING)
     assert sibling["direct_invoices"] == 0 and sibling["routed_invoices"] == 1
     assert len(sibling["rows"]) == 1
     assert Decimal(sibling["rows"][0]["qty"]) == 3 and sibling["rows"][0]["store"] == "Бар"
+    assert sibling["rows"][0]["prev_price"] == 900
     assert get_report(routed, day=12)["routed_invoices"] == 0
+
+
+def test_backdated_local_receipt_compared_to_earlier_routed_delivery_once(routed):
+    receipt(routed, 30, WHOLESALER, 5, 4, 600, details={"invoice": "A-12"})
+    transfer(routed, 40, WHOLESALER, KITCHEN, 2, 300, day=6)
+    receipt(routed, 41, KITCHEN, 9, 1, 650)
+    receipt(routed, 42, KITCHEN, 7, 3, 360, observed="2026-01-10T12:00:00+03")
+    report = get_report(routed)
+    assert report["routed_invoices"] == 0
+    [line] = report["rows"]
+    assert line["stamp"] == "2026-01-07T09:00:00"
+    assert line["noticed"] == "2026-01-10T12:00:00"
+    assert line["prev_date"] == "2026-01-06T09:00:00"
+    assert line["prev_price"] == 150 and line["lot_delta"] == -90
+    assert get_report(routed, day=12)["rows"] == []
+
+
+def test_late_earlier_invoice_invalidates_stock_but_not_previous_price_or_exact_morning(routed):
+    db = routed
+    db.execute("ALTER TABLE products ADD COLUMN main_unit_id uuid")
+    db.execute("UPDATE products SET main_unit_id=%s", (UNIT,))
+    db.execute(
+        "CREATE TEMP TABLE store_balance_reports("
+        "source_id text,accounting_timestamp timestamp,last_snapshot_id uuid,"
+        "last_seen_at timestamptz,covered_store_ids uuid[])"
+    )
+    db.execute(
+        "CREATE TEMP TABLE store_balance_items("
+        "snapshot_id uuid,store_id uuid,product_id uuid,amount numeric,sum numeric,"
+        "origin_snapshot_id uuid)"
+    )
+
+    def balance(serial, point, observed, qty, value):
+        snapshot = UUID(int=4000 + serial)
+        db.execute(
+            "INSERT INTO store_balance_reports VALUES ('primary',%s,%s,%s,NULL)",
+            (point, snapshot, observed),
+        )
+        db.execute(
+            "INSERT INTO store_balance_items VALUES (%s,%s,%s,%s,%s,NULL)",
+            (snapshot, KITCHEN, PRODUCT, qty, value),
+        )
+
+    # The earlier supply appeared in the database five hours after the later supply.
+    receipt(db, 1, KITCHEN, 6, 3, 60, observed="2026-01-10T17:00:00+03")
+    receipt(db, 2, KITCHEN, 7, 2, 50, observed="2026-01-10T12:00:00+03")
+    balance(1, "2026-01-07 08:59:59", "2026-01-10T16:00:00+03", 5, 50)
+    balance(2, "2026-01-07 09:00:00", "2026-01-10T18:00:00+03", 22, 4000)
+    balance(3, "2026-01-11 08:59:59", "2026-01-11T09:00:12+03", 23, 4100)
+    balance(4, "2026-01-11 09:30:00", "2026-01-11T09:31:00+03", 24, 4200)
+
+    def later():
+        return next(r for r in get_report(db)["rows"] if r["number"] == "2")
+
+    before = later()
+    assert before["prev_price"] == 20 and before["lot_delta"] == 10
+    assert before["stock_price"] is None and before["stock_reason"] == "stale"
+    assert before["morning_amount"] is None
+
+    # Recalculation covers the backdated posting. The new, real zero at
+    # 09:00 is a quantity, independent of the pre-receipt valuation.
+    db.execute(
+        "UPDATE store_balance_reports SET last_seen_at='2026-01-10T18:01:00+03' "
+        "WHERE last_snapshot_id=%s",
+        (UUID(int=4001),),
+    )
+    balance(5, "2026-01-11 09:00:00", "2026-01-11T09:01:00+03", 0, 0)
+    after = later()
+    assert after["stock_as_of"] == "2026-01-07T08:59:59"
+    assert after["stock_price"] == 10 and after["stock_percent"] == 150
+    assert after["morning_at"] == "2026-01-11T09:00:00"
+    assert after["morning_amount"] == 0
 
 
 def test_unconfirmed_sources_and_non_procurement_transfers(routed):
@@ -338,7 +424,7 @@ def test_backdated_pair_uses_first_ready_window_once(routed):
     assert get_report(routed, day=12)["routed_invoices"] == 0
 
 
-def test_confirmed_receipt_without_baseline_keeps_supplier_for_review(routed):
+def test_confirmed_receipt_without_baseline_keeps_supplier_and_price_in_detail(routed):
     origin = receipt(routed, 30, WHOLESALER, 8, 2, 300, details={"invoice": "A-12"})
     # The supplier reused the number on a different document with different goods.
     wrong = receipt(routed, 31, WHOLESALER, 8, 2, 300, details={"invoice": "A-12"})
@@ -348,8 +434,10 @@ def test_confirmed_receipt_without_baseline_keeps_supplier_for_review(routed):
     )
     transfer(routed, 40, WHOLESALER, KITCHEN, 2, 300)
     report = get_report(routed)
-    assert not report["rows"]
-    [row] = report["review_rows"]
+    assert not report["review_rows"]
+    [row] = report["rows"]
+    assert row["price"] == 150
+    assert row["prev_price"] is row["percent"] is row["lot_delta"] is None
     assert (row["number"], row["supplier"], row["origin_doc"]) == (
         "40",
         "Условный поставщик",

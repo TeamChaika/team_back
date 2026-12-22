@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, datetime
@@ -270,7 +271,6 @@ def create_portal(
         started = perf_counter()
         user_id = await request.app.state.auth.user(request.cookies.get(ACCESS_COOKIE))
         authenticated = perf_counter()
-        import os
 
         from app.support.models import Context
 
@@ -324,7 +324,6 @@ def create_portal(
         started = perf_counter()
         user_id = await request.app.state.auth.user(request.cookies.get(ACCESS_COOKIE))
         authenticated = perf_counter()
-        import os
 
         from app.support.models import Context
 
@@ -495,6 +494,7 @@ def create_portal(
             "can_manage": bool(scope.user.get("is_portal_admin")),
             "low_markup_reports_enabled": bool(scope.user.get("is_portal_admin")),
             "purchase_digest_enabled": bool(scope.user.get("is_portal_admin")),
+            "warehouse_purchases_enabled": os.getenv("RESTCONTROL_RUNTIME_MODE") != "tenant",
             "documents_enabled": web.documents_enabled,
             "modules": (["iiko"] if IIKO_SECTIONS.intersection(sections_for(scope.user)) else [])
             + (["deposits"] if "deposits" in sections_for(scope.user) else []),
@@ -611,13 +611,15 @@ def create_portal(
     @app.get("/api/purchase-prices")
     def purchase_prices(
         scope: ReportAccess,
-        kind: Literal["unlinked", "linked", "all", "receipts"] = "unlinked",
+        kind: Literal["unlinked", "linked", "all", "receipts", "warehouse"] = "unlinked",
         exclude_household: bool = True,
         recent_only: bool = True,
         recent_period: Literal["month"] | None = None,
         include_impact: bool = False,
         view: Literal["full", "top_increases"] = "full",
     ):
+        if kind == "warehouse" and os.getenv("RESTCONTROL_RUNTIME_MODE") == "tenant":
+            raise HTTPException(404, "Сравнение закупок по складам недоступно.")
         return repo.purchase_prices(
             scope,
             kind,
@@ -633,12 +635,20 @@ def create_portal(
         scope: ReportAccess,
         product_id: UUID,
         unit_id: UUID,
-        kind: Literal["all", "unlinked", "linked", "receipts"] = "all",
+        kind: Literal["all", "unlinked", "linked", "receipts", "warehouse"] = "all",
         linked: bool = False,
         store_id: UUID | None = None,
+        document_id: UUID | None = None,
     ):
+        if kind == "warehouse" and os.getenv("RESTCONTROL_RUNTIME_MODE") == "tenant":
+            raise HTTPException(404, "Сравнение закупок по складам недоступно.")
+        if kind == "warehouse" and (store_id is None or linked):
+            raise HTTPException(422, "Выберите склад получения.")
+        if document_id is not None and kind != "warehouse":
+            raise HTTPException(422, "Выбор накладной доступен в режиме по складам.")
         report = repo.purchase_prices(
-            scope, kind, False, (product_id, store_id, unit_id, linked), recent_only=False
+            scope, kind, False, (product_id, store_id, unit_id, linked), recent_only=False,
+            **({"document_id": document_id} if document_id else {}),
         )
         if not report["rows"]:
             raise HTTPException(404, "История цены не найдена или недоступна.")

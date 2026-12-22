@@ -689,6 +689,7 @@ class Repository:
         recent_period=None,
         include_impact=False,
         top_increases=False,
+        document_id=None,
     ):
         try:
             with self.connection(repeatable=True) as db:
@@ -702,9 +703,10 @@ class Repository:
                     recent_only=recent_only,
                     recent_period=recent_period,
                     top_increases=top_increases,
-                    require_prepared=kind == "receipts",
+                    require_prepared=kind in {"receipts", "warehouse"},
+                    **({"document_id": document_id} if document_id else {}),
                 )
-                if selection is None and include_impact:
+                if selection is None and include_impact and kind != "warehouse":
                     add_prepared_impacts(db, scope, report)
             return serial(report)
         except ValueError as exc:

@@ -25,6 +25,49 @@ def test_cutoff_is_current_report_date_from_0900_moscow():
     assert delivery.through_date(before + timedelta(seconds=1)) == DAY
 
 
+def test_tenant_never_waits_for_primary_snapshot(monkeypatch):
+    monkeypatch.setenv("RESTCONTROL_RUNTIME_MODE", "tenant")
+    now = datetime(2026, 10, 19, 6, 0, tzinfo=UTC)
+    assert not delivery._waiting_for_stock(None, [{"business_date": DAY}], now)
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_digest_proceeds_after_exact_balance_or_bounded_grace(digest, monkeypatch, published):
+    db, settings, bot, build = digest
+    db.execute(
+        "CREATE TABLE chaika.store_balance_reports "
+        "(source_id text,accounting_timestamp timestamp,last_seen_at timestamptz)"
+    )
+    db.execute(
+        "INSERT INTO chaika.store_balance_reports VALUES "
+        "('primary','2026-10-19 08:30:00','2026-10-19T09:00:00+03'),"
+        "('rms','2026-10-19 09:00:00','2026-10-19T09:00:00+03')"
+    )
+    now = datetime(2026, 10, 19, 6, 0, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(delivery, "datetime", Clock)
+    assert delivery.run_reports(settings, DAY, Event()) is True
+    build.assert_not_called()
+    bot.call.assert_not_called()
+    if published:
+        db.execute(
+            "INSERT INTO chaika.store_balance_reports VALUES "
+            "('primary','2026-10-19 09:00:00','2026-10-19T09:00:02+03')"
+        )
+        now += timedelta(seconds=3)
+    else:
+        now += delivery.STOCK_GRACE
+    delivery.run_reports(settings, DAY, Event())
+    delivery.run_reports(settings, DAY, Event())
+    build.assert_called_once()
+    bot.call.assert_called_once()
+
+
 @pytest.fixture
 def digest(database, monkeypatch):
     db, settings = database

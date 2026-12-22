@@ -154,6 +154,7 @@ def read_purchase_prices(
     as_of: date | None = None,
     top_increases=False,
     require_prepared=False,
+    document_id=None,
 ):
     """Latest price per product/unit/link across all accessible warehouses.
 
@@ -161,6 +162,14 @@ def read_purchase_prices(
     latest receipt timestamps are loaded when opening a single product's history.
     Recency limits the list's latest receipts, never the comparison history.
     """
+    if kind == "warehouse":
+        from app.web.warehouse_purchases import warehouse_report
+
+        return warehouse_report(
+            db, scope, spec, exclude_household, selection,
+            recent_only=recent_only, recent_period=recent_period,
+            as_of=as_of, top_increases=top_increases, document_id=document_id,
+        )
     join_sql, fields_sql, linked_sql = JOIN, FIELDS, LINKED
     stamp_sql, store_sql = STAMP, "coalesce(i.store_id,t.default_store_id)"
     clauses = [ELIGIBLE, "(" + spec["guard"] + ")"]
