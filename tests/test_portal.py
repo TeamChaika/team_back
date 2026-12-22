@@ -94,9 +94,12 @@ class FakeRepository:
         recent_period=None,
         include_impact=False,
         top_increases=False,
+        document_id=None,
     ):
         if selection:
             assert recent_only is False
+            if kind == "warehouse" and document_id is not None:
+                return {"rows": [{"store_id": str(selection[1]), "document_id": str(document_id)}]}
             return {"rows": []}
         return {
             "ids": [str(i) for i in scope.ids],
@@ -234,6 +237,22 @@ def test_purchase_impact_requires_auth_and_preserves_selected_price_scope(client
     assert client.get(url).status_code == 403
 
 
+def test_warehouse_prices_and_invoice_history_validate_warehouse_and_scope(client):
+    login(client)
+    url = "/api/purchase-prices"
+    response = client.get(url + "?kind=warehouse&view=top_increases")
+    assert response.json()["kind"] == "warehouse" and response.json()["top_increases"]
+    history = f"{url}/history?product_id={USER}&unit_id={USER}&document_id={USER}"
+    assert client.get(history + "&kind=warehouse").status_code == 422
+    history += f"&store_id={DEPARTMENT}"
+    assert client.get(history + "&kind=receipts").status_code == 422
+    assert client.get(history + "&kind=warehouse&linked=true").status_code == 422
+    assert client.get(history + f"&kind=warehouse&department_id={OTHER}").status_code == 403
+    assert client.get(history + "&kind=warehouse").json() == {
+        "document_id": str(USER), "store_id": str(DEPARTMENT)
+    }
+
+
 def test_price_history_validates_scope_and_does_not_leak_unknown_products(client):
     url = f"/api/purchase-prices/history?product_id={USER}&store_id={DEPARTMENT}&unit_id={USER}"
     assert client.get(url).status_code == 401
@@ -258,6 +277,7 @@ def test_login_uses_database_role_and_safe_cookies(client):
         "can_manage": False,
         "low_markup_reports_enabled": False,
         "purchase_digest_enabled": False,
+        "warehouse_purchases_enabled": True,
         "profit_loss_access": None,
         "documents_enabled": False,
         "live_sales_enabled": False,
@@ -364,6 +384,7 @@ def test_dashboard_login_refresh_and_logout_across_domains(split_domain_client):
         "can_manage": False,
         "low_markup_reports_enabled": False,
         "purchase_digest_enabled": False,
+        "warehouse_purchases_enabled": True,
         "profit_loss_access": None,
         "documents_enabled": False,
         "live_sales_enabled": False,

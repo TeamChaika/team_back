@@ -84,7 +84,7 @@ def rechecked_lines(lines, params, spec, *, detail):
     return sql, [*spec["params"], *params, PROCUREMENT_GROUP]
 
 
-def prepared_queries(db, scope, spec, excluded_products=None, *, detail=False):
+def prepared_queries(db, scope, spec, excluded_products=None, *, detail=False, warehouse=False):
     available = db.execute(
         "SELECT to_regclass('chaika.purchase_receipts_prepared') IS NOT NULL AS available"
     ).fetchone()["available"]
@@ -98,7 +98,24 @@ def prepared_queries(db, scope, spec, excluded_products=None, *, detail=False):
         return None
     stale = current["revision"] != source_revision(db)
     clauses, params = ["generation_id=%s"], [current["id"]]
-    if scope.unrestricted:
+    if warehouse:
+        # A restaurant report follows the *receiving* warehouse even for an
+        # owner who can also see the originating legal entity. Do not list the
+        # procurement warehouse a second time alongside the distributed goods.
+        clauses.append(
+            "store_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM chaika.stores procurement "
+            "WHERE procurement.source_id='primary' AND procurement.id=store_id "
+            "AND procurement.parent_id=%s)"
+        )
+        params.append(PROCUREMENT_GROUP)
+        if not scope.unrestricted:
+            clauses.extend([
+                "store_id=ANY(%s::uuid[])",
+                "NOT has_unknown_store",
+                "required_store_ids <@ %s::uuid[]",
+            ])
+            params.extend([list(scope.store_ids)] * 2)
+    elif scope.unrestricted:
         clauses.append("receipt_route='direct'")
     else:
         clauses.extend(
@@ -115,7 +132,7 @@ def prepared_queries(db, scope, spec, excluded_products=None, *, detail=False):
         params.append(excluded_products)
     where = " AND ".join(clauses)
     lines = "SELECT * FROM chaika.purchase_receipts_prepared_lines WHERE " + where
-    if stale and not scope.unrestricted:
+    if stale and (not scope.unrestricted or warehouse):
         # A timestamp may combine a moved document with a still-visible receipt.
         # Re-aggregate authorized lines before ranking; the seven-date summary
         # lacks document IDs and cannot restore a newly needed eighth date.
