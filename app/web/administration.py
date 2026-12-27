@@ -1,6 +1,7 @@
 """Account provisioning and deposit configuration, available only to portal admins."""
 
 import re
+from collections import defaultdict
 from contextlib import contextmanager
 from typing import Annotated, Literal
 from uuid import UUID
@@ -192,14 +193,20 @@ class Administration:
                 "venue AS name FROM chaika_deposits.deposits WHERE venue IS NOT NULL ORDER "
                 "BY name"
             ).fetchall()
+        warehouse_by_user = defaultdict(list)
+        for grant in warehouse_grants:
+            warehouse_by_user[grant["user_id"]].append(grant["store_id"])
+        departments_by_user = defaultdict(list)
+        for grant in grants:
+            departments_by_user[grant["user_id"]].append(grant["department_id"])
+        deposits_by_user = defaultdict(list)
+        for grant in deposits:
+            deposits_by_user[grant["user_id"]].append(grant)
         for user in users:
-            user["warehouse_ids"] = [
-                g["store_id"] for g in warehouse_grants if g["user_id"] == user["id"]
-            ]
-            user["department_ids"] = [
-                g["department_id"] for g in grants if g["user_id"] == user["id"]
-            ]
-            own = [g for g in deposits if g["user_id"] == user["id"]]
+            uid = user["id"]
+            user["warehouse_ids"] = warehouse_by_user[uid]
+            user["department_ids"] = departments_by_user[uid]
+            own = deposits_by_user[uid]
             user["deposits_all"] = any(g["is_all"] for g in own)
             user["deposits_create"] = any(g["is_all"] and g["can_create"] for g in own)
             user["deposit_grants"] = [

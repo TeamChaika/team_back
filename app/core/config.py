@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from pydantic import Field, HttpUrl, SecretStr, field_validator
+from pydantic import Field, HttpUrl, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -20,6 +20,8 @@ class Settings(BaseSettings):
 
     app_name: str = Field(default="Chaika Team API", min_length=1)
     database_url: SecretStr = SecretStr("")
+    web_db_pool_min_size: int = Field(default=2, ge=1, le=20)
+    web_db_pool_max_size: int = Field(default=8, ge=2, le=50)
     sync_api_key: SecretStr = SecretStr("")
     iiko_all_assembly_timeout_seconds: float = Field(default=180, gt=0, le=300)
     iiko_all_assembly_max_response_bytes: int = Field(
@@ -109,6 +111,12 @@ class Settings(BaseSettings):
         if (value.path or "").rstrip("/") != "/resto/api":
             raise ValueError("Укажите полный адрес API с окончанием /resto/api")
         return value
+
+    @model_validator(mode="after")
+    def validate_pool_bounds(self) -> "Settings":
+        if self.web_db_pool_max_size < self.web_db_pool_min_size:
+            raise ValueError("web_db_pool_max_size must be >= web_db_pool_min_size")
+        return self
 
     @property
     def iiko_configured(self) -> bool:

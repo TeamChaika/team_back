@@ -16,8 +16,18 @@ def main() -> None:
     if not 1 <= port <= 65535:
         raise SystemExit("PORT must be an integer between 1 and 65535.")
 
+    kwargs: dict[str, object] = {
+        "host": "0.0.0.0",
+        "port": port,
+        "workers": 1,
+        "access_log": False,
+    }
+    forwarded_allow_ips = os.environ.get("CHAIKA_FORWARDED_ALLOW_IPS", "").strip()
+    if forwarded_allow_ips:
+        kwargs["forwarded_allow_ips"] = forwarded_allow_ips
+
     verify_archive_startup()
-    uvicorn.run("app.portal:app", host="0.0.0.0", port=port, workers=1, access_log=False)
+    uvicorn.run("app.portal:app", **kwargs)
 
 
 if __name__ == "__main__":

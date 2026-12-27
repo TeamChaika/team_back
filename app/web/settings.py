@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.config import BACKEND_DIR
@@ -21,6 +21,13 @@ class WebSettings(BaseSettings):
     session_days: int = Field(default=30, ge=1, le=90)
     frontend_dir: Path = BACKEND_DIR / "frontend/dist"
     max_login_attempts: int = Field(default=10, ge=1, le=100)
+    max_ip_login_attempts: int = Field(default=50, ge=1, le=500)
     deposits_api_url: str = "https://pay.chaika.team/api/v1"
     documents_api_url: str = "https://iiko.chaika.team/api/portal-documents"
     documents_enabled: bool = False
+
+    @model_validator(mode="after")
+    def require_secure_cookie_for_https(self) -> "WebSettings":
+        if self.origin.strip().lower().startswith("https://") and not self.secure_cookie:
+            raise ValueError("HTTPS origin requires CHAIKA_WEB_SECURE_COOKIE=true")
+        return self
