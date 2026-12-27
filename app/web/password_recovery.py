@@ -21,7 +21,7 @@ class ResetPassword(BaseModel):
     new_password: SecretStr = Field(min_length=8, max_length=128)
 
 
-def reset(service, web, repo, payload, *, transport=None):
+def reset(service, web, repo, payload, *, transport=None, on_reset=None):
     key = web.auth_admin_key.get_secret_value()
     if not key:
         raise HTTPException(503, "Восстановление пароля сейчас недоступно.")
@@ -57,6 +57,8 @@ def reset(service, web, repo, payload, *, transport=None):
                 "Новый пароль сохранён. Войдите с ним; если появится обязательная смена, "
                 "завершите её в профиле.",
             ) from None
+        if on_reset is not None:
+            on_reset(ticket["portal_id"])
     return {"status": "ok"}
 
 
@@ -81,7 +83,13 @@ def create_recovery_router(repo, web, *, transport=None):
         attempts.check(request.client.host if request.client else "unknown")
         tokens.check(recovery.digest(payload.token.get_secret_value()))
         result = await run_in_threadpool(
-            reset, native(request), web, repo, payload, transport=transport
+            reset,
+            native(request),
+            web,
+            repo,
+            payload,
+            transport=transport,
+            on_reset=request.app.state.auth.invalidate_user,
         )
         for name in (ACCESS_COOKIE, REFRESH_COOKIE):
             response.delete_cookie(

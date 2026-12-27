@@ -108,6 +108,7 @@ def create_profile_router(access, repo):
                 session = await change_password(
                     auth, scope.user["id"], request.cookies[ACCESS_COOKIE], payload
                 )
+                auth.invalidate_user(scope.user["id"])
         except psycopg.Error:
             if session is None:
                 raise

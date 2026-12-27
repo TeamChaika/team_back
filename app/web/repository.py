@@ -5,6 +5,8 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import Decimal, localcontext
+from threading import Lock
+from time import monotonic
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -197,6 +199,8 @@ class Repository:
 
     def __init__(self, settings: Settings):
         self.settings = settings
+        self._topology_lock = Lock()
+        self._topology_cache: tuple[float, list[dict], list[dict], list[dict]] | None = None
         from app.web.warehouse_sales import WarehouseSales
 
         self.warehouse_sales = WarehouseSales(settings, policy_reader=self.sync_policy)
@@ -241,6 +245,37 @@ class Repository:
             yield db
             db.execute("COMMIT")
 
+    def invalidate_topology_cache(self):
+        lock = getattr(self, "_topology_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._topology_cache = None
+
+    def _cached_topology(self):
+        settings = getattr(self, "settings", None)
+        lock = getattr(self, "_topology_lock", None)
+        if settings is None or lock is None:
+            return None
+        ttl = settings.web_topology_cache_seconds
+        if ttl <= 0 or "connection" in self.__dict__:
+            return None
+        with lock:
+            if self._topology_cache is not None and self._topology_cache[0] > monotonic():
+                return self._topology_cache[1:]
+        return None
+
+    def _store_topology(self, nodes, stores, rms):
+        settings = getattr(self, "settings", None)
+        lock = getattr(self, "_topology_lock", None)
+        if settings is None or lock is None:
+            return
+        ttl = settings.web_topology_cache_seconds
+        if ttl <= 0 or "connection" in self.__dict__ or not nodes:
+            return
+        with lock:
+            self._topology_cache = (monotonic() + ttl, nodes, stores, rms)
+
     def scope(self, user_id: UUID, selected: UUID | tuple[UUID, ...] | None = None) -> Scope:
         with self.connection() as db:
             return self._read_scope(db, user_id, selected)
@@ -258,12 +293,22 @@ class Repository:
         selection = tuple(
             sorted(set((selected,) if isinstance(selected, UUID) else selected or ()), key=str)
         )
-        # On analytics requests the active profile and topology share a pipeline.
+        # A store can move between departments. Never use a cached parent to
+        # decide whether a restricted account can access it.
         users = self._active_profile(db, user_id) if user is None else None
+        cached = self._cached_topology()
+        if cached is not None and users is not None:
+            user = users.fetchone()
+            users = None
+        if cached is not None and not (
+            user and user.get("all_departments", user["role"] == "owner")
+            and user.get("warehouse_scope_mode", "all") != "selected"
+        ):
+            cached = None
         node_rows = db.execute(
             "SELECT id,parent_id,name,code,type,present_in_latest FROM chaika.corporate_nodes "
             "WHERE source_id='primary'"
-        )
+        ) if cached is None else None
         grants = db.execute(
             "SELECT department_id FROM chaika.web_department_access WHERE user_id=%s "
             "AND source_id='primary'",
@@ -271,11 +316,11 @@ class Repository:
         )
         store_rows = db.execute(
             "SELECT id,parent_id,name FROM chaika.stores WHERE source_id='primary'"
-        )
+        ) if cached is None else None
         rms_rows = db.execute(
             "SELECT source_id,department_id FROM chaika.rms_bindings WHERE "
             "state='matched' AND chain_source_id='primary'"
-        )
+        ) if cached is None else None
         if users is not None:
             user = users.fetchone()
         if not user:
@@ -284,8 +329,11 @@ class Repository:
             return Scope(user, (), None, (), ())
         if not IIKO_SECTIONS.intersection(sections_for(user)):
             raise HTTPException(403, "Этой учётной записи доступны только депозиты.")
-        nodes = node_rows.fetchall()
-        stores = store_rows.fetchall()
+        if cached is None:
+            nodes, stores, rms = node_rows.fetchall(), store_rows.fetchall(), rms_rows.fetchall()
+            self._store_topology(nodes, stores, rms)
+        else:
+            nodes, stores, rms = cached
         parents = {n["id"]: n["parent_id"] for n in nodes + stores}
         department_grants = {r["department_id"] for r in grants.fetchall()}
         all_departments = user.get("all_departments", user["role"] == "owner")
@@ -327,7 +375,6 @@ class Repository:
             if has_store_scope(s["id"], parents, visible)
             and (not restricted or s["id"] in warehouse_ids)
         )
-        rms = rms_rows.fetchall()
         rms_ids = tuple(r["source_id"] for r in rms if r["department_id"] in visible)
         return Scope(
             user,

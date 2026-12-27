@@ -124,3 +124,43 @@ def test_retry_budget_has_one_overall_deadline(monkeypatch, caplog):
     assert exc.value.status_code == 503
     assert time.monotonic() - started < 0.5
     assert "reason=deadline" in caplog.text
+
+
+def test_user_verification_coalesces_concurrent_requests_and_caches_briefly():
+    from uuid import UUID
+
+    uid = UUID("00000000-0000-4000-8000-000000000099")
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.02)
+        return httpx.Response(200, json={"id": str(uid)})
+
+    async def run():
+        auth = Auth(
+            WebSettings(
+                _env_file=None,
+                supabase_url="https://auth.example.invalid",
+                anon_key=SECRET,
+                auth_cache_seconds=15,
+            ),
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            first = await asyncio.gather(*(auth.user("valid-token") for _ in range(5)))
+            assert first == [uid] * 5
+            assert calls == 1
+            assert await auth.user("valid-token") == uid
+            assert calls == 1
+            auth.invalidate_token("valid-token")
+            assert await auth.user("valid-token") == uid
+            assert calls == 2
+            auth.invalidate_user(uid)
+            assert await auth.user("valid-token") == uid
+            assert calls == 3
+        finally:
+            await auth.client.aclose()
+
+    asyncio.run(run())

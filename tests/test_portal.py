@@ -583,6 +583,19 @@ def test_https_origin_requires_secure_cookie():
         )
 
 
+def test_repository_topology_cache_stores_and_invalidates():
+    from app.web.repository import Repository
+
+    repo = Repository(Settings(_env_file=None, web_topology_cache_seconds=60))
+    assert repo._cached_topology() is None
+    nodes = [{"id": DEPARTMENT, "parent_id": None, "name": "A", "code": "1", "type": "DEPARTMENT"}]
+    repo._store_topology(nodes, [], [])
+    cached = repo._cached_topology()
+    assert cached is not None and cached[0] == nodes
+    repo.invalidate_topology_cache()
+    assert repo._cached_topology() is None
+
+
 def test_discount_details_require_origin_and_pass_only_visible_departments(client, monkeypatch):
     calls = []
     monkeypatch.setattr(
