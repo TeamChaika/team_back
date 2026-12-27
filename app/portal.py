@@ -359,6 +359,7 @@ def create_portal(
         auth = request.app.state.auth
         auth.check_origin(request)
         token = request.cookies.get(ACCESS_COOKIE)
+        auth.invalidate_token(token)
         response = JSONResponse({"status": "logged_out"})
         if token:
             try:

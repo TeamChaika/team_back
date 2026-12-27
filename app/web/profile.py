@@ -104,6 +104,7 @@ def create_profile_router(access, repo):
         session = await change_password(
             auth, scope.user["id"], request.cookies[ACCESS_COOKIE], payload
         )
+        auth.invalidate_user(scope.user["id"])
         try:
             await run_in_threadpool(repo.complete_password_change, scope.user["id"])
         except psycopg.Error:

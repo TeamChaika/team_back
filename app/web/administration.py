@@ -516,8 +516,11 @@ def create_admin_router(access, repo, web, store=None):
         )
 
     @router.post("/accounts/{user_id}")
-    def update_account(user_id: UUID, payload: EditAccount, actor: Admin):
-        return store.save_account(actor, user_id, payload)
+    def update_account(user_id: UUID, payload: EditAccount, request: Request, actor: Admin):
+        result = store.save_account(actor, user_id, payload)
+        if not payload.active:
+            request.app.state.auth.invalidate_user(user_id)
+        return result
 
     @router.get("/venues")
     def venues(actor: Admin):
