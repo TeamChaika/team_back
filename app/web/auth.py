@@ -1,10 +1,11 @@
 """Validate every session through Supabase; permissions come only from our database."""
 
 import asyncio
+import hashlib
 import logging
 import re
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from threading import Lock
 from uuid import UUID
 
@@ -75,8 +76,14 @@ class LoginLimiter:
 
 
 class Auth:
+    MAX_CACHED_TOKENS = 1024
+
     def __init__(self, settings: WebSettings, transport=None):
         self.settings = settings
+        self._cache_ttl = settings.auth_cache_seconds
+        self._cache_lock = Lock()
+        self._token_cache: OrderedDict[str, tuple[UUID, float]] = OrderedDict()
+        self._inflight: dict[str, asyncio.Future[UUID]] = {}
         self.client = httpx.AsyncClient(
             base_url=settings.supabase_url.rstrip("/") + "/auth/v1/",
             headers={"apikey": settings.anon_key.get_secret_value()},
@@ -85,6 +92,21 @@ class Auth:
             follow_redirects=False,
             transport=transport,
         )
+
+    @staticmethod
+    def _token_key(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def invalidate_token(self, token: str | None) -> None:
+        if token:
+            with self._cache_lock:
+                self._token_cache.pop(self._token_key(token), None)
+
+    def invalidate_user(self, user_id: UUID) -> None:
+        with self._cache_lock:
+            stale = [key for key, (uid, _) in self._token_cache.items() if uid == user_id]
+            for key in stale:
+                self._token_cache.pop(key, None)
 
     async def call(self, method: str, path: str, **kwargs):
         # Never log a response body, URL query, email, password or bearer token.
@@ -165,11 +187,45 @@ class Auth:
     async def user(self, token: str | None) -> UUID:
         if not token or len(token) > 8192:
             raise HTTPException(401, "Войдите в систему.")
-        payload = await self.call("GET", "user", headers={"Authorization": "Bearer " + token})
+        key = self._token_key(token)
+        now = time.monotonic()
+        if self._cache_ttl > 0:
+            with self._cache_lock:
+                cached = self._token_cache.get(key)
+                if cached is not None:
+                    uid, expires_at = cached
+                    if expires_at > now:
+                        self._token_cache.move_to_end(key)
+                        return uid
+                    self._token_cache.pop(key, None)
+        inflight = self._inflight.get(key)
+        if inflight is not None:
+            return await asyncio.shield(inflight)
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[UUID] = loop.create_future()
+        self._inflight[key] = future
         try:
-            return UUID(payload["id"])
-        except (KeyError, TypeError, ValueError):
-            raise HTTPException(401, "Сессия недействительна.") from None
+            payload = await self.call("GET", "user", headers={"Authorization": "Bearer " + token})
+            try:
+                uid = UUID(payload["id"])
+            except (KeyError, TypeError, ValueError):
+                raise HTTPException(401, "Сессия недействительна.") from None
+            if self._cache_ttl > 0:
+                with self._cache_lock:
+                    self._token_cache[key] = (uid, time.monotonic() + self._cache_ttl)
+                    self._token_cache.move_to_end(key)
+                    while len(self._token_cache) > self.MAX_CACHED_TOKENS:
+                        self._token_cache.popitem(last=False)
+            if not future.done():
+                future.set_result(uid)
+            return uid
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
+                future.exception()
+            raise
+        finally:
+            self._inflight.pop(key, None)
 
     def cookies(self, response: Response, payload: dict):
         for name, value, age in [

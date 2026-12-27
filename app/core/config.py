@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     database_url: SecretStr = SecretStr("")
     web_db_pool_min_size: int = Field(default=2, ge=1, le=20)
     web_db_pool_max_size: int = Field(default=8, ge=2, le=50)
+    web_topology_cache_seconds: float = Field(default=60.0, ge=0, le=300)
     sync_api_key: SecretStr = SecretStr("")
     iiko_all_assembly_timeout_seconds: float = Field(default=180, gt=0, le=300)
     iiko_all_assembly_max_response_bytes: int = Field(
