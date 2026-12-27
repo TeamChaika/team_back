@@ -404,6 +404,7 @@ def setup(request):
         _env_file=None,
         anon_key="synthetic",
         origin=PRIMARY_ORIGIN,
+        secure_cookie=True,
         documents_enabled=True,
         shift_now_telegram_access=getattr(request, "param", None),
     )

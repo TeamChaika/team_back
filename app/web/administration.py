@@ -512,9 +512,12 @@ def create_admin_router(access, repo, web, store=None):
         await employee_passwords.confirm_owner(
             request.app.state.auth, actor, request.cookies[ACCESS_COOKIE], payload.owner_password
         )
-        return await run_in_threadpool(
-            employee_passwords.issue, store, actor, user_id, payload.revision, web
-        )
+        try:
+            return await run_in_threadpool(
+                employee_passwords.issue, store, actor, user_id, payload.revision, web
+            )
+        finally:
+            request.app.state.auth.invalidate_user(user_id)
 
     @router.post("/accounts", status_code=201)
     async def create_account(payload: NewAccount, request: Request, actor: Admin):

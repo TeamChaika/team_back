@@ -129,7 +129,11 @@ def create_portal(
 
         async def start_background():
             nonlocal scheduler
-            if settings.sync_enabled and settings.iiko_shared_read_sessions and not shutdown_requested.is_set():
+            if (
+                settings.sync_enabled
+                and settings.iiko_shared_read_sessions
+                and not shutdown_requested.is_set()
+            ):
                 from app.scheduler import start_process
 
                 scheduler = start_process()
@@ -452,6 +456,8 @@ def create_portal(
                         },
                         status_code=503,
                     )
+            finally:
+                auth.invalidate_token(token)
         for name in (ACCESS_COOKIE, REFRESH_COOKIE):
             response.delete_cookie(
                 name, path="/", secure=web.secure_cookie, httponly=True, samesite="strict"

@@ -41,6 +41,8 @@ def reset(service, web, repo, payload, *, transport=None, on_reset=None):
                     payload.new_password.get_secret_value(),
                     transport=transport,
                 )
+                if on_reset is not None:
+                    on_reset(ticket["portal_id"])
                 if not confirmed:
                     logger.warning("telegram_password_recovery_unconfirmed")
                     raise HTTPException(
@@ -57,8 +59,6 @@ def reset(service, web, repo, payload, *, transport=None, on_reset=None):
                 "Новый пароль сохранён. Войдите с ним; если появится обязательная смена, "
                 "завершите её в профиле.",
             ) from None
-        if on_reset is not None:
-            on_reset(ticket["portal_id"])
     return {"status": "ok"}
 
 

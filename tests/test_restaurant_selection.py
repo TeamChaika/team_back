@@ -80,6 +80,16 @@ def permission_repo():
     return repo, db
 
 
+def test_cached_store_cannot_cross_department_grant():
+    repo = Repository(Settings(_env_file=None, web_topology_cache_seconds=60))
+    db = PermissionDatabase()
+    nodes = db.execute("chaika.corporate_nodes").fetchall()
+    # SC used to be in A but now belongs to C, outside this manager's grant.
+    repo._store_topology(nodes, [{"id": SC, "parent_id": A}], [])
+    assert SC not in repo._read_scope(db, USER).store_ids
+    assert SA in repo._read_scope(db, USER).store_ids
+
+
 def test_group_unions_stores_rms_and_employee_codes(permission_repo):
     repo, _ = permission_repo
     scope = repo.scope(USER, (B, A, B))
