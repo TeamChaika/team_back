@@ -93,7 +93,8 @@ def create_portal(
         policy_reader=getattr(repo, "sync_policy", None),
         last_known_store=PostgresShiftLastKnown(settings) if repository is None else None,
     )
-    limiter = LoginLimiter(web.max_login_attempts)
+    ip_limiter = LoginLimiter(web.max_ip_login_attempts)
+    account_limiter = LoginLimiter(web.max_login_attempts)
     chats = assistant_store or AssistantStore(repo)
     employees = employee_editor or EmployeeEditor(settings, repo)
     live_sales = (
@@ -124,14 +125,17 @@ def create_portal(
         )
         app.state.commercial_invoices = commercial_service(app.state.documents, document_config)
         scheduler = None
+        shutdown_requested = asyncio.Event()
 
         async def start_background():
             nonlocal scheduler
-            if settings.sync_enabled and settings.iiko_shared_read_sessions:
+            if settings.sync_enabled and settings.iiko_shared_read_sessions and not shutdown_requested.is_set():
                 from app.scheduler import start_process
 
                 scheduler = start_process()
                 ready = await wait_for_collector()
+                if shutdown_requested.is_set():
+                    return
                 # The indicator worker has its own retry cycle even if startup is slow.
                 if hasattr(indicators, "start"):
                     indicators.start()
@@ -143,7 +147,7 @@ def create_portal(
                     await run_in_threadpool(live_sales.get)
                 except HTTPException:
                     pass  # LiveSales logs the fixed error code; requests can retry later.
-            if settings.sync_enabled and scheduler is None:
+            if settings.sync_enabled and scheduler is None and not shutdown_requested.is_set():
                 from app.scheduler import start_process
 
                 scheduler = start_process()
@@ -180,6 +184,7 @@ def create_portal(
                 document_worker = asyncio.create_task(supervise())
             yield
         finally:
+            shutdown_requested.set()
             if auto_receipts is not None:
                 stop_receipts.set()
                 await auto_receipts
@@ -187,7 +192,8 @@ def create_portal(
                 document_worker.cancel()
                 await asyncio.gather(document_worker, return_exceptions=True)
             if background is not None:
-                await background
+                background.cancel()
+                await asyncio.gather(background, return_exceptions=True)
             if scheduler is not None:
                 from app.scheduler import stop_process
 
@@ -385,13 +391,14 @@ def create_portal(
     async def login(payload: Login, request: Request, response: Response):
         auth = request.app.state.auth
         auth.check_origin(request)
-        limiter.check(request.client.host if request.client else "unknown")
+        ip_limiter.check(request.client.host if request.client else "unknown")
         candidates = login_candidates(payload.email)
         email = (
             await run_in_threadpool(repo.resolve_login_email, candidates)
             if len(candidates) > 1
             else candidates[0]
         )
+        account_limiter.check(email.lower())
         result = await auth.call(
             "POST",
             "token?grant_type=password",
@@ -444,8 +451,10 @@ def create_portal(
                         },
                         status_code=503,
                     )
-        response.delete_cookie(ACCESS_COOKIE, path="/")
-        response.delete_cookie(REFRESH_COOKIE, path="/")
+        for name in (ACCESS_COOKIE, REFRESH_COOKIE):
+            response.delete_cookie(
+                name, path="/", secure=web.secure_cookie, httponly=True, samesite="strict"
+            )
         return response
 
     @app.get("/api/me")

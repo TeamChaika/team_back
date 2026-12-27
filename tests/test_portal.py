@@ -398,7 +398,14 @@ def test_dashboard_login_refresh_and_logout_across_domains(split_domain_client):
         },
     }
     assert client.post("/api/auth/refresh", headers=headers).status_code == 200
-    assert client.post("/api/auth/logout", headers=headers).status_code == 200
+    logout_response = client.post("/api/auth/logout", headers=headers)
+    assert logout_response.status_code == 200
+    logout_cookies = logout_response.headers.get_list("set-cookie")
+    assert len(logout_cookies) == 2
+    assert all(
+        all(flag in cookie for flag in ("HttpOnly", "Secure", "SameSite=strict", "Max-Age=0"))
+        for cookie in logout_cookies
+    )
     assert client.get("/api/me", headers=headers).status_code == 401
 
 
@@ -533,6 +540,47 @@ def test_login_rate_limit(client):
     for _ in range(10):
         assert login(client).status_code == 200
     assert login(client).status_code == 429
+
+
+def test_login_rate_limit_isolates_accounts_sharing_nat_ip(client):
+    headers = {"Origin": "http://127.0.0.1:8013"}
+    for _ in range(10):
+        assert (
+            client.post(
+                "/api/auth/login",
+                headers=headers,
+                json={"email": "first@example.invalid", "password": "private-password"},
+            ).status_code
+            == 200
+        )
+    assert (
+        client.post(
+            "/api/auth/login",
+            headers=headers,
+            json={"email": "first@example.invalid", "password": "private-password"},
+        ).status_code
+        == 429
+    )
+    assert (
+        client.post(
+            "/api/auth/login",
+            headers=headers,
+            json={"email": "second@example.invalid", "password": "private-password"},
+        ).status_code
+        == 200
+    )
+
+
+def test_https_origin_requires_secure_cookie():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        WebSettings(
+            _env_file=None,
+            anon_key="test",
+            origin="https://dashboard.chaika.team",
+            secure_cookie=False,
+        )
 
 
 def test_discount_details_require_origin_and_pass_only_visible_departments(client, monkeypatch):
