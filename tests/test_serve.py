@@ -7,6 +7,7 @@ from app import serve
 
 @pytest.mark.parametrize("value,expected", [(None, 8000), ("", 8000), ("9001", 9001)])
 def test_start_uses_platform_port_and_public_api(monkeypatch, value, expected):
+    monkeypatch.delenv("CHAIKA_FORWARDED_ALLOW_IPS", raising=False)
     if value is None:
         monkeypatch.delenv("PORT", raising=False)
     else:
@@ -18,6 +19,26 @@ def test_start_uses_platform_port_and_public_api(monkeypatch, value, expected):
         (
             "app.portal:app",
             {"host": "0.0.0.0", "port": expected, "workers": 1, "access_log": False},
+        )
+    ]
+
+
+def test_start_passes_forwarded_allow_ips_when_configured(monkeypatch):
+    monkeypatch.setenv("PORT", "8000")
+    monkeypatch.setenv("CHAIKA_FORWARDED_ALLOW_IPS", "127.0.0.1,10.0.0.0/8")
+    calls = []
+    monkeypatch.setattr(serve.uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+    serve.main()
+    assert calls == [
+        (
+            "app.portal:app",
+            {
+                "host": "0.0.0.0",
+                "port": 8000,
+                "workers": 1,
+                "access_log": False,
+                "forwarded_allow_ips": "127.0.0.1,10.0.0.0/8",
+            },
         )
     ]
 
