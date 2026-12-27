@@ -171,23 +171,34 @@ class Repository:
             db.execute("COMMIT")
 
     def invalidate_topology_cache(self):
-        with self._topology_lock:
+        lock = getattr(self, "_topology_lock", None)
+        if lock is None:
+            return
+        with lock:
             self._topology_cache = None
 
     def _cached_topology(self):
-        ttl = self.settings.web_topology_cache_seconds
+        settings = getattr(self, "settings", None)
+        lock = getattr(self, "_topology_lock", None)
+        if settings is None or lock is None:
+            return None
+        ttl = settings.web_topology_cache_seconds
         if ttl <= 0 or "connection" in self.__dict__:
             return None
-        with self._topology_lock:
+        with lock:
             if self._topology_cache is not None and self._topology_cache[0] > monotonic():
                 return self._topology_cache[1:]
         return None
 
     def _store_topology(self, nodes, stores, rms):
-        ttl = self.settings.web_topology_cache_seconds
+        settings = getattr(self, "settings", None)
+        lock = getattr(self, "_topology_lock", None)
+        if settings is None or lock is None:
+            return
+        ttl = settings.web_topology_cache_seconds
         if ttl <= 0 or "connection" in self.__dict__ or not nodes:
             return
-        with self._topology_lock:
+        with lock:
             self._topology_cache = (monotonic() + ttl, nodes, stores, rms)
 
     def scope(self, user_id: UUID, selected: UUID | tuple[UUID, ...] | None = None) -> Scope:
