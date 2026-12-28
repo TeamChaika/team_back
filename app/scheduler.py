@@ -166,15 +166,25 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled", progress_db=Non
             if stop.is_set():
                 raise SyncError("scheduled_sync_interrupted")
             end = min(first + timedelta(days=6), yesterday)
-            result = synchronize_history(
-                settings,
-                first,
-                end,
-                CaptureStop(stop),
-                directory=root / first.isoformat(),
-                reports=root / "raw",
-                refresh=True,
-            )
+            # A live report can hold a shared lock between weekly batches.
+            # Only retry a denied reference_lock, before the next iiko read.
+            for attempt in range(5):
+                try:
+                    result = synchronize_history(
+                        settings,
+                        first,
+                        end,
+                        CaptureStop(stop),
+                        directory=root / first.isoformat(),
+                        reports=root / "raw",
+                        refresh=True,
+                    )
+                    break
+                except SyncError as error:
+                    if str(error) != "sync_already_running" or attempt == 4:
+                        raise
+                    if stop.wait(2**attempt):
+                        raise SyncError("scheduled_sync_interrupted") from None
             if result["status"] != "succeeded":
                 raise SyncError("scheduled_sales_incomplete")
             first = end + timedelta(days=1)

@@ -53,6 +53,64 @@ def test_sales_history_continues_after_each_prefetch_cleanup(monkeypatch, tmp_pa
     assert prepared_after == [60]
 
 
+def test_sales_lock_contention_at_last_window_does_not_repeat_first_56_days(
+    monkeypatch, tmp_path
+):
+    from app import sync_sales_history as history
+    from app.services import sync_jobs
+
+    calls, prepared = [], []
+    slot = datetime(2026, 12, 28, 2, tzinfo=scheduler.ZONE)
+    stop = Event()
+    monkeypatch.setattr(stop, "wait", lambda seconds: False)
+    monkeypatch.setattr(sync_jobs, "ROOT", tmp_path)
+    monkeypatch.setattr(scheduler, "prepare_purchase_impact", lambda *_: prepared.append(True))
+
+    def capture(settings, first, last, capture_stop, **kwargs):
+        calls.append((first, last))
+        if len(calls) == 9:
+            raise scheduler.SyncError("sync_already_running")
+        return {"status": "succeeded"}
+
+    monkeypatch.setattr(history, "synchronize_history", capture)
+    scheduler.run_job(scheduler.Job("sales_history", "History", 2), slot, None, stop)
+    assert len(calls) == 10
+    assert len(set(calls[:9])) == 9
+    assert calls[-1] == calls[-2] == (slot.date() - timedelta(days=4), slot.date() - timedelta(1))
+    assert prepared == [True]
+
+
+@pytest.mark.parametrize(
+    "code,cancel,expected,waits",
+    [
+        ("sync_already_running", False, "sync_already_running", [1, 2, 4, 8]),
+        ("sync_already_running", True, "scheduled_sync_interrupted", [1]),
+        ("sales_history_already_running", False, "sales_history_already_running", []),
+        ("sales_history_day_not_committed", False, "sales_history_day_not_committed", []),
+    ],
+)
+def test_sales_lock_retry_is_bounded_and_only_for_lock_denial(
+    monkeypatch, tmp_path, code, cancel, expected, waits
+):
+    from app import sync_sales_history as history
+    from app.services import sync_jobs
+
+    calls, delays = [], []
+    stop = Event()
+    monkeypatch.setattr(stop, "wait", lambda seconds: delays.append(seconds) or cancel)
+    monkeypatch.setattr(sync_jobs, "ROOT", tmp_path)
+
+    def capture(*args, **kwargs):
+        calls.append(args[1])
+        raise scheduler.SyncError(code)
+
+    monkeypatch.setattr(history, "synchronize_history", capture)
+    with pytest.raises(scheduler.SyncError, match=f"^{expected}$"):
+        scheduler.run_job(scheduler.Job("sales", "Daily", 6), datetime.now(UTC), None, stop)
+    assert delays == waits
+    assert len(calls) == (1 if cancel else 1 + len(waits))
+
+
 @pytest.mark.parametrize("job_key,expected_days", [("documents", 2), ("document_history", 60)])
 def test_document_batch_prepares_once_after_all_days(monkeypatch, tmp_path, job_key, expected_days):
     from app import sync_invoices
