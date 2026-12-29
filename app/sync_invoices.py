@@ -17,6 +17,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from app.core.config import BACKEND_DIR, Settings
+from app.integrations.iiko.document_conflict import CONFLICTS
 from app.invoice_lines import numbered_invoice_items
 from app.outgoing_storage import publish_outgoing_invoices
 from app.services.read_completion import ReadCompletion, complete_read
@@ -284,13 +285,16 @@ def fetch_day(client: httpx.Client, day: date, stop: Event, resource: str = RESO
                 upstream_code = failure.get("error", {}).get("code")
             except (ValueError, AttributeError):
                 upstream_code = None
-            if upstream_code == "iiko_document_http_409":
-                raise DayReadError(f"iiko_{resource}_http_409")
+            if not isinstance(upstream_code, str):
+                upstream_code = None
+            if upstream_code in CONFLICTS:
+                raise DayReadError(upstream_code.replace("iiko_document_", f"iiko_{resource}_", 1))
             if upstream_code in {
                 "iiko_invoices_invalid_response",
                 "iiko_writeoffs_invalid_response",
                 "iiko_outgoing_invalid_response",
                 "iiko_transfers_invalid_response",
+                "iiko_writeoffs_export_failed",
                 "iiko_transfers_export_failed",
                 "iiko_invoices_too_large",
                 "iiko_outgoing_too_large",

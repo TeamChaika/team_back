@@ -187,12 +187,16 @@ def test_prepares_after_partial_batch_even_on_global_failure(monkeypatch, tmp_pa
     assert len(calls) == 3 and calls[-1] == "prices"
 
 
+@pytest.mark.parametrize(
+    "failure", ["iiko_writeoffs_http_409", "iiko_transfers_department_access_http_409"]
+)
 def test_document_retry_is_durable_and_only_requests_the_missing_resource(
-    db, monkeypatch, tmp_path
+    db, monkeypatch, tmp_path, failure
 ):
     from app import sync_invoices
     from app.services import sync_jobs
 
+    resource = failure.split("_")[1]
     job = scheduler.Job("document_history", "History", 3)
     monkeypatch.setattr(scheduler, "JOBS", (job,))
     monkeypatch.setattr(sync_jobs, "ROOT", tmp_path)
@@ -204,8 +208,8 @@ def test_document_retry_is_durable_and_only_requests_the_missing_resource(
     def capture(settings, api, day, end, requests, stop, *, isolate_day):
         calls.append((day, [r.resource for r in requests]))
         return [
-            {"status": "failed", "error_code": "iiko_writeoffs_http_409"}
-            if len(calls) == 1 and r.resource == "writeoffs"
+            {"status": "failed", "error_code": failure}
+            if len(calls) == 1 and r.resource == resource
             else {"status": "succeeded"}
             for r in requests
         ]
@@ -220,17 +224,17 @@ def test_document_retry_is_durable_and_only_requests_the_missing_resource(
     status, code, retry = db.execute(
         "SELECT status,error_code,next_retry_at FROM chaika.scheduled_sync_runs"
     ).fetchone()
-    assert status == "failed" and code == "iiko_writeoffs_http_409"
+    assert status == "failed" and code == failure
     assert retry > now + timedelta(hours=5)
     scheduler.run_due(db, None, Event(), now=now)
     assert len(calls) == 60
     db.execute(
         "UPDATE chaika.scheduled_sync_runs SET next_retry_at=now()-interval '1 hour',"
         "document_progress=jsonb_set(document_progress,%s,to_jsonb(now()-interval '1 hour'))",
-        ([first.isoformat(), "writeoffs", "retry_at"],),
+        ([first.isoformat(), resource, "retry_at"],),
     )
     scheduler.run_due(db, None, Event(), now=now)
-    assert calls[60:] == [(first, ["writeoffs"])]
+    assert calls[60:] == [(first, [resource])]
     status, progress = db.execute(
         "SELECT status,document_progress FROM chaika.scheduled_sync_runs"
     ).fetchone()

@@ -224,7 +224,17 @@ def test_failure_logout_and_resume_skip_completed_day(db, source, tmp_path, monk
     assert output.stat().st_mode & 0o777 == 0o600
 
 
-def test_scheduled_day_isolates_export_and_finishes_session(db, source, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "upstream,expected",
+    [
+        ("iiko_document_http_409", "iiko_writeoffs_http_409"),
+        ("iiko_document_department_access_http_409", "iiko_writeoffs_department_access_http_409"),
+        ("iiko_writeoffs_export_failed", "iiko_writeoffs_export_failed"),
+    ],
+)
+def test_scheduled_day_isolates_export_and_finishes_session(
+    db, source, tmp_path, monkeypatch, upstream, expected
+):
     seen = []
     client_factory = httpx.Client
 
@@ -238,7 +248,7 @@ def test_scheduled_day_isolates_export_and_finishes_session(db, source, tmp_path
         if path == "logout":
             return httpx.Response(200, json={"state": "logged_out"})
         if path == "writeoffs":
-            return httpx.Response(502, json={"error": {"code": "iiko_document_http_409"}})
+            return httpx.Response(502, json={"error": {"code": upstream}})
         assert path == "incoming-invoices"
         return httpx.Response(200, json={})
 
@@ -265,7 +275,7 @@ def test_scheduled_day_isolates_export_and_finishes_session(db, source, tmp_path
     assert results[1]["counts"]["completed_days"] == 1
     assert db.execute(
         "SELECT status, error_code FROM chaika.sync_runs WHERE id=%s", (results[0]["run_id"],)
-    ).fetchone() == ("failed", "iiko_writeoffs_http_409")
+    ).fetchone() == ("failed", expected)
 
 
 @pytest.mark.parametrize(
@@ -273,6 +283,8 @@ def test_scheduled_day_isolates_export_and_finishes_session(db, source, tmp_path
     [
         ("iiko_document_http_409", "iiko_writeoffs_http_409"),
         ("iiko_writeoffs_too_large", "iiko_writeoffs_too_large"),
+        ("iiko_document_access_http_409", "iiko_writeoffs_access_http_409"),
+        ("iiko_writeoffs_export_failed", "iiko_writeoffs_export_failed"),
     ],
 )
 def test_upstream_conflict_skips_immediate_retries(code, expected):

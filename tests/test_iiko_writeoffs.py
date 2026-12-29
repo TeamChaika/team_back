@@ -109,6 +109,47 @@ def test_document_conflict_is_classified_without_returning_upstream_details(tmp_
     assert "Private department" not in result.text
 
 
+@pytest.mark.parametrize(
+    "message,code",
+    [
+        ("У пользователя нет доступа к подразделению", "iiko_document_department_access_http_409"),
+        ("Недостаточно прав для просмотра документа", "iiko_document_access_http_409"),
+        ("Отсутствуют права на подразделения", "iiko_document_department_access_http_409"),
+        ("Access to department X is forbidden", "iiko_document_department_access_http_409"),
+        ("Unknown document", "iiko_document_http_409"),
+        ("x" * 4100 + " no access", "iiko_document_http_409"),
+    ],
+)
+def test_document_conflict_reports_only_fixed_categories(tmp_path, caplog, message, code):
+    source = Source((message + " PrivateName token-test").encode(), statuses=[409])
+    with TestClient(app(source, tmp_path)) as client:
+        result = client.get(BASE, params=PARAMS)
+    assert result.status_code == 502
+    assert result.json()["error"]["code"] == code
+    assert "PrivateName" not in result.text + caplog.text
+    assert "token-test" not in result.text + caplog.text
+    assert not list(tmp_path.iterdir())
+    if code == "iiko_document_http_409":
+        assert "подразделен" not in result.json()["error"]["message"]
+
+
+def test_document_conflict_does_not_depend_on_reading_error_body(tmp_path):
+    class Broken(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            raise httpx.ReadError("sensitive contents")
+            yield b""
+
+    def handler(request):
+        if request.url.path.endswith(("/auth", "/logout")):
+            return httpx.Response(200, text=TOKEN)
+        return httpx.Response(409, stream=Broken())
+
+    with TestClient(app(handler, tmp_path)) as client:
+        result = client.get(BASE, params=PARAMS)
+    assert result.json()["error"]["code"] == "iiko_document_http_409"
+    assert "sensitive" not in result.text
+
+
 def test_precision_cost_nulls_statuses_dates_and_revision_are_preserved(tmp_path):
     source = Source(
         body(

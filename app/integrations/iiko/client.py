@@ -18,6 +18,7 @@ import httpx
 from app.core.config import Settings
 from app.core.logging import configure_http_logging
 from app.integrations.iiko.dictionaries import DICTIONARIES, DictionaryKind
+from app.integrations.iiko.document_conflict import document_conflict
 from app.integrations.iiko.errors import IikoError
 from app.schemas.iiko_cash_shifts import CashShiftFilter
 from app.schemas.iiko_olap_sales import DailySalesQuery
@@ -158,12 +159,7 @@ class IikoClient:
                         "v2/documents/writeoff",
                         "v2/documents/internalTransfer",
                     }:
-                        raise IikoError(
-                            "iiko_document_http_409",
-                            "iiko отклонила чтение документов (HTTP 409). "
-                            "Проверьте доступ к подразделениям за выбранную дату.",
-                            upstream_status_code=409,
-                        )
+                        raise await document_conflict(response)
                     raise IikoError(
                         "iiko_request_rejected",
                         f"iiko отклонил запрос (HTTP {response.status_code}). "
