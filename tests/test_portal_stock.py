@@ -184,6 +184,8 @@ def test_store_selection_and_zero_rows(db, stock):
 
 
 def test_writeoff_total_sums_current_costs_without_multiplying_quantity(db, inventory):
+    from app.web.assistant_documents import writeoff_totals
+
     _, _, snapshots = inventory
     publish_inventory(db, snapshots, date(2026, 9, 9))
     doc = db.execute("SELECT id FROM chaika.writeoffs").fetchone()[0]
@@ -207,8 +209,70 @@ def test_writeoff_total_sums_current_costs_without_multiplying_quantity(db, inve
     scope = Scope({"role": "owner"}, (), None, (), ())
     result = repo.resources(scope, "writeoffs")
     assert result["rows"][0]["writeoff_sum"] == "630.34123456789123456789"
+    day = date(2026, 9, 9)
+    totals = writeoff_totals(repo, scope, day, day)
+    assert totals["cost"] == Decimal("630.34123456789123456789")
+    assert totals["unknown_cost"] == 0 and totals["by_store"][0]["total_documents"] == 1
+    restricted = Scope({"role": "manager"}, (), None, (uuid4(),), ())
+    assert not writeoff_totals(repo, restricted, day, day)["by_store"]
     assert (
         repo.detail(scope, "writeoffs", doc)["header"]["writeoff_sum"] == "630.34123456789123456789"
     )
     db.execute("UPDATE chaika.writeoff_items SET cost=NULL WHERE num=2")
     assert repo.resources(scope, "writeoffs")["rows"][0]["writeoff_sum"] is None
+    totals = writeoff_totals(repo, scope, day, day)
+    assert totals["cost"] is None and totals["unknown_cost"] == 1
+
+
+def test_executive_writeoffs_count_all_67_split_statuses_and_do_not_leak(db, stock):
+    from app.web.assistant_documents import writeoff_totals
+
+    scope, store, _, hidden, product, _, secret = stock
+    day = date(2026, 9, 9)
+    db.execute("UPDATE chaika.writeoffs SET store_id=%s", (store,))
+    db.execute("UPDATE chaika.writeoff_items SET cost=11,amount=9")
+    # 60 processed, 6 drafts, 1 deleted. Another store and a previous period
+    # both have real costs which must stay out of today's total.
+    for n in range(1, 69):
+        state = "PROCESSED" if n < 60 or n > 66 else "NEW" if n < 66 else "DELETED"
+        doc = uuid4()
+        db.execute(
+            "INSERT INTO chaika.writeoffs SELECT source_id,%s,%s,date_incoming,%s,%s,"
+            "account_id,last_export_date-%s,details,first_seen_at,last_seen_at,last_snapshot_id "
+            "FROM chaika.writeoffs WHERE document_number='W1'",
+            (doc, str(n), state, hidden if n == 67 else store, int(n == 68)),
+        )
+        db.execute(
+            "INSERT INTO chaika.writeoff_items SELECT source_id,%s,1,%s,amount,%s,measure_unit_id,"
+            "amount_factor,details,true FROM chaika.writeoff_items WHERE document_id="
+            "(SELECT id FROM chaika.writeoffs WHERE document_number='W1')",
+            (doc, secret if n == 67 else product, 330 if n == 68 else 11 if n < 60 else 99999),
+        )
+
+    repo = object.__new__(Repository)
+
+    @contextmanager
+    def connection(**kwargs):
+        yield db
+
+    repo.connection = connection
+    scope.user["sections"] = ["writeoffs"]
+    result = writeoff_totals(repo, scope, day, day)
+    assert result["total_documents"] == 67 and result["posted"] == 60
+    assert result["drafts"] == 6 and result["deleted"] == 1
+    assert result["cost"] == 660 and result["unknown_cost"] == 0 and "documents" not in result
+    assert result["by_venue"][0]["venue"] == "Restaurant" and result["by_venue"][0]["cost"] == 660
+    assert result["top_products"][0]["cost"] == 660
+    assert result["previous"]["cost"] == 330 and result["change"]["percent"] == 100
+    assert "Секретное мясо" not in str(result) and "99999" not in str(result)
+    assert result["revenue_share"] is None
+    assert writeoff_totals(repo, scope, day, day, venue="Outside").get("error")
+    with_docs = writeoff_totals(repo, scope, day, day, details=True)
+    assert len(with_docs["documents"]) == 15 and with_docs["omitted"] == 52
+    db.execute(
+        "UPDATE chaika.writeoff_items SET cost=NULL WHERE document_id="
+        "(SELECT id FROM chaika.writeoffs WHERE document_number='W1')"
+    )
+    partial = writeoff_totals(repo, scope, day, day)
+    assert partial["cost"] is None and partial["known_cost"] == 649
+    assert partial["unknown_cost"] == 1 and partial["change"]["percent"] is None

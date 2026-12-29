@@ -84,6 +84,28 @@ def test_late_post_both_surfaces_two_benchmarks_and_exact_balance(
     assert ui["morning_amount"] == 0 and ui["morning_reason"] is None
     assert ui["morning_at"] == "2026-01-11T09:00:00"
     assert ui["supplier"] == "Условный поставщик"
+    # The assistant must use the exact same dates, stock valuation, and late posting.
+    from types import SimpleNamespace
+
+    from app.web.assistant import Context, DataTools, WarehouseItem, WarehouseSearch
+    from app.web.assistant_warehouse import warehouse_history, warehouse_prices
+    from app.web.repository import serial
+
+    def report(scope, kind, household, selection=None, **kw):
+        kw.pop("include_impact", None)
+        return serial(prices(kind=kind, selection=selection, exclude_household=household, **kw))
+
+    scope = Scope({"role": "owner"}, ({"id": VENUE},), VENUE, (KITCHEN,), ())
+    tools = DataTools(SimpleNamespace(purchase_prices=report), scope, Context(kind="warehouse"))
+    query = WarehouseSearch(query="", store="", sort="dashboard")
+    [item] = warehouse_prices(tools, query)["rows"]
+    assert Decimal(item["previous_price"]) == 150
+    assert Decimal(item["stock_price"]) == 100
+    assert Decimal(item["lot_delta"]) == -300
+    assert Decimal(item["morning_amount"]) == 0
+    history = warehouse_history(tools, WarehouseItem(item=item["item"]))
+    assert Decimal(history["receipts"][1]["price"]) == 150
+    assert history["store"] == ui["store"]
     excel = get_report(routed)["rows"]
     assert len(excel) == 2
     lot = next(row for row in excel if row["doc"] == str(current))

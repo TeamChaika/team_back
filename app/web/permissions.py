@@ -26,7 +26,9 @@ FINANCE_SECTIONS = {"profit-loss", "profit-loss-accounting"}
 IIKO_SECTIONS = set(SECTIONS) - {"deposits"}
 DOCUMENT_SECTIONS = {"transfers", "writeoffs"}
 ANALYTICS_SECTIONS = IIKO_SECTIONS - DOCUMENT_SECTIONS
-ASSISTANT_SECTIONS = frozenset({"purchase-prices", "overview", "sales", "writeoffs", "balances"})
+ASSISTANT_SECTIONS = frozenset({
+    "purchase-prices", "overview", "sales", "writeoffs", "balances", "transfers",
+})
 
 
 def finance_level(user):
@@ -60,7 +62,7 @@ def sections_for(user):
 def require_section(user, section):
     allowed = set(sections_for(user))
     if section == "assistant":
-        if not (allowed & ASSISTANT_SECTIONS):
+        if not (allowed & ASSISTANT_SECTIONS) and finance_level(user) != "owner":
             raise HTTPException(403, "Нет доступа к этому разделу.")
         return
     if section not in allowed:
