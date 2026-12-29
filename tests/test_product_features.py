@@ -226,11 +226,13 @@ def test_anomaly_detection_flags_sales_discounts_and_returns(db):
             }
         ],
     )
+    db.execute("SET LOCAL ROLE postgres")
     db.execute(
         "UPDATE chaika.sales_report_rows SET discount=20000, return_sum=7500 "
         "WHERE department_id=%s",
         (A,),
     )
+    db.execute("SET LOCAL ROLE chaika_backend")
     orig = db.row_factory
     db.row_factory = dict_row
     try:
@@ -315,6 +317,13 @@ def test_expanded_assistant_analytics_mode_checks_permissions_and_calls_tools():
 
 def test_portal_menu_engineering_and_action_center_routes():
     class RouteRepo(FakeRepository):
+        def overview(self, scope, start, end, granularity, **kwargs):
+            return {
+                "ids": [str(i) for i in scope.ids],
+                "granularity": granularity,
+                "compare": kwargs.get("compare", "previous"),
+            }
+
         def menu_engineering(self, scope, start, end):
             return {"start": str(start), "end": str(end), "summary": {"dish_count": 0}, "rows": []}
 
@@ -357,3 +366,4 @@ def test_portal_menu_engineering_and_action_center_routes():
         assert "pending_documents" in r_action.json()
         r_yoy = client.get("/api/overview?start=2026-10-01&end=2026-10-07&compare=yoy")
         assert r_yoy.status_code == 200
+        assert r_yoy.json()["compare"] == "yoy"
