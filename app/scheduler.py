@@ -230,7 +230,8 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled", progress_db=Non
         from app.documents.catalog_sync import refresh_after_inventory
         from app.sync_inventory import synchronize_inventory
 
-        synchronize_inventory(settings, API, day, root / f"{job.key}.json", job=job.key)
+        options = {"lock_stop": stop} if job.key == "products" and namespace == "scheduled" else {}
+        synchronize_inventory(settings, API, day, root / f"{job.key}.json", job=job.key, **options)
         if job.key != "assembly_charts":
             refresh_after_inventory()
     elif job.key == "cash_shifts":
