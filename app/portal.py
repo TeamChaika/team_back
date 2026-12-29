@@ -30,6 +30,7 @@ from app.services.order_topology import read_topology
 from app.services.sales_drilldown import discount_details
 from app.services.shared_reports import wait_for_collector
 from app.services.sync_jobs import SyncJobError
+from app.web.action_center import read_action_center
 from app.web.administration import create_admin_router
 from app.web.assistant import AssistantSettings, Message, answer_question
 from app.web.assistant_store import AssistantStore
@@ -57,6 +58,7 @@ from app.web.permissions import (
     sections_for,
     warehouse_capabilities,
 )
+from app.web.plans import read_plans
 from app.web.profile import create_profile_router
 from app.web.repository import NoRestaurants, Repository, Scope, serial
 from app.web.settings import WebSettings
@@ -301,6 +303,11 @@ def create_portal(
             scope.user.get("display_name", "Сотрудник"),
         )
         require_personal_password(scope.user)
+        if os.getenv("RESTCONTROL_RUNTIME_MODE") == "tenant":
+            if request.url.path in {"/api/menu-engineering", "/api/plans", "/api/action-center"}:
+                raise HTTPException(404, "Раздел недоступен.")
+            if request.url.path.startswith("/api/assistant/"):
+                require_section(scope.user, "purchase-prices")
         require_section(scope.user, section_for_path(request.url.path))
         require_warehouse_section(scope, section_for_path(request.url.path))
         request.state.timings = [
@@ -510,6 +517,11 @@ def create_portal(
             "can_manage": bool(scope.user.get("is_portal_admin")),
             "low_markup_reports_enabled": bool(scope.user.get("is_portal_admin")),
             "purchase_digest_enabled": bool(scope.user.get("is_portal_admin")),
+            "anomaly_alerts_enabled": (
+                bool(scope.user.get("is_portal_admin"))
+                and not scope.warehouse_restricted
+                and os.getenv("RESTCONTROL_RUNTIME_MODE") != "tenant"
+            ),
             "warehouse_purchases_enabled": os.getenv("RESTCONTROL_RUNTIME_MODE") != "tenant",
             "documents_enabled": web.documents_enabled,
             "modules": (["iiko"] if IIKO_SECTIONS.intersection(sections_for(scope.user)) else [])
@@ -602,6 +614,7 @@ def create_portal(
         include_archived: bool = False,
         view: Literal["full", "trend"] = "full",
         sync_only: bool = False,
+        compare: Literal["previous", "yoy"] = "previous",
     ):
         if sync_only:
             scope = repo.implicit_report_scope(
@@ -610,8 +623,11 @@ def create_portal(
         else:
             scope = repo.analytics_scope(scope, include_archived)
         check_period(start, end)
-        if start.toordinal() <= (end - start).days + 1:
+        if compare == "previous" and start.toordinal() <= (end - start).days + 1:
             raise HTTPException(422, "Для выбранной даты невозможно определить предыдущий период.")
+        if compare == "yoy" and start.year <= 2000:
+            raise HTTPException(422, "Для выбранной даты невозможно определить прошлый год.")
+        extra = {"compare": compare} if compare != "previous" else {}
         bundle, metadata = None, None
         if (
             live_sales
@@ -620,9 +636,27 @@ def create_portal(
         ):
             bundle, metadata = live_sales.get(scope)
         result = repo.overview(
-            scope, start, end, granularity, live_bundle=bundle, trend_only=view == "trend"
+            scope, start, end, granularity, live_bundle=bundle,
+            trend_only=view == "trend", **extra,
         )
         return {**result, "live": metadata} if metadata is not None and view == "full" else result
+
+    @app.get("/api/menu-engineering")
+    def menu_engineering(
+        scope: ReportAccess,
+        start: date,
+        end: date,
+    ):
+        check_period(start, end)
+        return repo.menu_engineering(scope, start, end)
+
+    @app.get("/api/action-center")
+    def action_center(request: Request, scope: ReportAccess):
+        return read_action_center(repo, scope, getattr(request.app.state, "documents", None))
+
+    @app.get("/api/plans")
+    def plans(scope: ReportAccess, month: str | None = None):
+        return read_plans(repo, scope, month)
 
     @app.get("/api/purchase-prices")
     def purchase_prices(

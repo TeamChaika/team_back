@@ -106,11 +106,27 @@ def buckets(start, end, grain):
     return [days for _, days in groups]
 
 
-def build_overview(scope, start, end, grain, coverage, daily, dishes, *, trend_only=False):
+def shift_year_back(day: date) -> date:
+    try:
+        return day.replace(year=day.year - 1)
+    except ValueError:
+        return day.replace(year=day.year - 1, day=28)
+
+
+def comparison_bounds(start: date, end: date, compare: str = "previous") -> tuple[date, date]:
+    if compare == "yoy":
+        return shift_year_back(start), shift_year_back(end)
     days = (end - start).days + 1
-    previous_start, previous_end = start - timedelta(days=days), start - timedelta(days=1)
-    current_rows = [r for r in daily if r["business_date"] >= start]
-    previous_rows = [r for r in daily if r["business_date"] < start]
+    return start - timedelta(days=days), start - timedelta(days=1)
+
+
+def build_overview(
+    scope, start, end, grain, coverage, daily, dishes, *, trend_only=False, compare="previous"
+):
+    days = (end - start).days + 1
+    previous_start, previous_end = comparison_bounds(start, end, compare)
+    current_rows = [r for r in daily if start <= r["business_date"] <= end]
+    previous_rows = [r for r in daily if previous_start <= r["business_date"] <= previous_end]
     current = period(coverage, current_rows, scope, start, end)
     previous = period(coverage, previous_rows, scope, previous_start, previous_end)
     trends = {}
@@ -118,7 +134,11 @@ def build_overview(scope, start, end, grain, coverage, daily, dishes, *, trend_o
         trend = []
         for group in buckets(start, end, option):
             a, b = group[0], group[-1]
-            pa, pb = a - timedelta(days=days), b - timedelta(days=days)
+            pa, pb = (
+                (shift_year_back(a), shift_year_back(b))
+                if compare == "yoy"
+                else (a - timedelta(days=days), b - timedelta(days=days))
+            )
             now = period(coverage, [r for r in daily if a <= r["business_date"] <= b], scope, a, b)
             before = period(
                 coverage, [r for r in daily if pa <= r["business_date"] <= pb], scope, pa, pb
@@ -132,19 +152,22 @@ def build_overview(scope, start, end, grain, coverage, daily, dishes, *, trend_o
         "granularity": grain,
         "trend": trends[grain],
     }
+    if not trend_only or compare != "previous":
+        summary["compare"] = compare
     if trend_only:
         return summary
 
     by_department = defaultdict(lambda: {"current": [], "previous": []})
     for row in daily:
-        by_department[row["department_id"]][
-            "current" if row["business_date"] >= start else "previous"
-        ].append(row)
+        if start <= row["business_date"] <= end:
+            by_department[row["department_id"]]["current"].append(row)
+        elif previous_start <= row["business_date"] <= previous_end:
+            by_department[row["department_id"]]["previous"].append(row)
     names = {d["id"]: d.get("name") for d in scope.departments}
     restaurants = []
     for department_id, rows in by_department.items():
         now = totals(rows["current"], days, complete=current["complete"])
-        before = totals(rows["previous"], days, complete=previous["complete"])
+        before = totals(rows["previous"], previous["days"], complete=previous["complete"])
         restaurants.append(
             {
                 "department_id": department_id,
@@ -196,20 +219,25 @@ def build_overview(scope, start, end, grain, coverage, daily, dishes, *, trend_o
 
 
 def read_overview(
-    db, scope, start: date, end: date, grain: str, *, live_bundle=None, trend_only=False
+    db, scope, start: date, end: date, grain: str, *, live_bundle=None, trend_only=False,
+    compare: str = "previous",
 ):
     from app.web.warehouse_analytics import require_department_report
 
     require_department_report(scope)
-    previous_start = start - timedelta(days=(end - start).days + 1)
+    previous_start, previous_end = comparison_bounds(start, end, compare)
     base = (
         " FROM chaika.sales_report_days d "
         "JOIN chaika.sales_report_sets s ON s.id=d.current_set_id "
         "JOIN chaika.sales_reports r ON r.set_id=s.id "
     )
-    bounds = "d.source_id='primary' AND d.business_date BETWEEN %s AND %s"
+    bounds = (
+        "d.source_id='primary' AND "
+        "((d.business_date BETWEEN %s AND %s) OR (d.business_date BETWEEN %s AND %s))"
+    )
     live_day = date.fromisoformat(live_bundle["manifest"]["business_date"]) if live_bundle else None
     bounds += " AND (%s::date IS NULL OR d.business_date<>%s)"
+    range_params = (previous_start, previous_end, start, end, live_day, live_day)
     kinds = ["daily"] if trend_only else ["daily", "dishes"]
     coverage_query = db.execute(
         "SELECT d.business_date,r.kind,s.reviewed,s.checks,r.observed_at"
@@ -217,7 +245,7 @@ def read_overview(
         + "WHERE "
         + bounds
         + " AND r.kind=ANY(%s) ORDER BY d.business_date",
-        (previous_start, end, live_day, live_day, kinds),
+        (*range_params, kinds),
     )
     daily_query = db.execute(
         "SELECT d.business_date,x.department_id,x.revenue,x.cost,x.checks,x.guests"
@@ -225,7 +253,7 @@ def read_overview(
         + "JOIN chaika.sales_report_rows x ON x.report_id=r.id WHERE "
         + bounds
         + " AND r.kind='daily' AND x.department_id=ANY(%s::uuid[]) ORDER BY d.business_date",
-        (previous_start, end, live_day, live_day, scope.ids),
+        (*range_params, scope.ids),
     )
     dishes_query = None
     if not trend_only:
@@ -254,7 +282,7 @@ def read_overview(
             "CASE WHEN COUNT(quantity)=COUNT(*) THEN SUM(quantity) END AS quantity "
             "FROM scoped GROUP BY is_current,dish_id,"
             "CASE WHEN dish_id IS NULL THEN COALESCE(dish_name,'') END) " + top_filter,
-            (start, previous_start, end, live_day, live_day, scope.ids),
+            (start, *range_params, scope.ids),
         )
     # Submit all independent queries to the pipeline before waiting for any rows.
     coverage = coverage_query.fetchall()
@@ -265,7 +293,9 @@ def read_overview(
         coverage += report_coverage(live_bundle, kinds)
         daily += report_rows(live_bundle, "daily", scope)
     if dishes_query is None:
-        return build_overview(scope, start, end, grain, coverage, daily, (), trend_only=True)
+        return build_overview(
+            scope, start, end, grain, coverage, daily, (), trend_only=True, compare=compare
+        )
     dishes = dishes_query.fetchall()
     if live_bundle is not None:
         grouped = {(r["is_current"], r["dish_id"], r["fallback_name"]): r for r in dishes}
@@ -295,4 +325,4 @@ def read_overview(
                         else None
                     )
         dishes = list(grouped.values())
-    return build_overview(scope, start, end, grain, coverage, daily, dishes)
+    return build_overview(scope, start, end, grain, coverage, daily, dishes, compare=compare)

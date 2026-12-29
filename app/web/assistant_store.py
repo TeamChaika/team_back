@@ -24,6 +24,11 @@ def access_hash(scope):
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
+def same_context(stored, current):
+    # Conversations created before analytics used purchase mode implicitly.
+    return {"mode": "purchases", "recent_period": None, **stored} == current
+
+
 class AssistantStore:
     def __init__(self, repo):
         self.repo = repo
@@ -83,7 +88,9 @@ class AssistantStore:
             ).fetchone()
             if old:
                 conv = self._conversation(db, scope, old["conversation_id"])
-                if old["question"] != payload.question or conv["context"] != context:
+                if old["question"] != payload.question or not same_context(
+                    conv["context"], context
+                ):
                     raise HTTPException(409, "Идентификатор запроса уже использован.")
                 if old["status"] == "completed":
                     return old["conversation_id"], True
@@ -101,7 +108,7 @@ class AssistantStore:
             conversation_id = payload.conversation_id or uuid4()
             if payload.conversation_id:
                 row = self._conversation(db, scope, conversation_id)
-                if row["context"] != context:
+                if not same_context(row["context"], context):
                     raise HTTPException(409, "Контекст изменился. Начните новый диалог.")
                 count = db.execute(
                     "SELECT count(*) AS n FROM chaika.assistant_turns "

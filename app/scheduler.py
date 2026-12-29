@@ -74,6 +74,7 @@ def _schedule():
     return (
         Job("purchase_morning", "Остатки для закупок на 09:00", 9, 0),
         *_STANDARD_JOBS,
+        Job("anomaly_alerts", "Оповещения об отклонениях в Telegram", minute=50),
         Job("purchase_history", "Остатки перед поступлениями", minute=35),
     )
 
@@ -157,6 +158,10 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled", progress_db=Non
         from app.low_markup_delivery import run_reports
 
         run_reports(settings, yesterday, stop)
+    elif job.key == "anomaly_alerts":
+        from app.anomaly_alerts import run_anomaly_alerts
+
+        run_anomaly_alerts(settings, stop)
     elif job.key in {"sales", "sales_history"}:
         from app.sync_sales_history import synchronize_history
 

@@ -7,9 +7,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 COPY requirements-linux.lock ./
-RUN python -m pip install --no-cache-dir \
-    --index-url https://pypi.tuna.tsinghua.edu.cn/simple \
-    --require-hashes --only-binary=:all: -r requirements-linux.lock \
+RUN (python -m pip install --no-cache-dir --retries 5 \
+        --index-url https://pypi.org/simple \
+        --require-hashes --only-binary=:all: -r requirements-linux.lock \
+    || python -m pip install --no-cache-dir --retries 5 \
+        --index-url https://pypi.tuna.tsinghua.edu.cn/simple \
+        --require-hashes --only-binary=:all: -r requirements-linux.lock) \
     && useradd --uid 10001 --create-home appuser \
     && mkdir -p /app/.local \
     && chown appuser:appuser /app/.local

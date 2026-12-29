@@ -1,5 +1,6 @@
 """Account provisioning and deposit configuration, available only to portal admins."""
 
+import os
 import re
 from collections import defaultdict
 from contextlib import contextmanager
@@ -13,6 +14,12 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 from starlette.concurrency import run_in_threadpool
 
 from app.web import employee_passwords, purchase_digest
+from app.web.anomaly_alerts import (
+    AnomalyRuleWrite,
+    preview_department_alerts,
+    read_alert_settings,
+    save_alert_rule,
+)
 from app.web.auth import ACCESS_COOKIE, LoginLimiter
 from app.web.low_markup_reports import DestinationWrite, read_settings, save_destination
 from app.web.operation_settings import (
@@ -23,6 +30,7 @@ from app.web.operation_settings import (
     save_operation_settings,
 )
 from app.web.permissions import ANALYTICS_SECTIONS, FINANCE_SECTIONS, SECTIONS, require_admin
+from app.web.plans import MonthlyPlanWrite, save_plan
 from app.web.repository import Scope, serial
 
 
@@ -449,6 +457,9 @@ def create_admin_router(access, repo, web, store=None):
 
     async def admin(request: Request, scope: Annotated[Scope, Depends(access)]):
         require_admin(scope.user)
+        if request.url.path.startswith(("/api/management/anomaly-alerts", "/api/management/plans")):
+            if os.getenv("RESTCONTROL_RUNTIME_MODE") == "tenant" or scope.warehouse_restricted:
+                raise HTTPException(403, "Этот раздел доступен только на уровне заведения.")
         if request.method != "GET":
             request.app.state.auth.check_origin(request)
         return scope.user["id"]
@@ -470,6 +481,22 @@ def create_admin_router(access, repo, web, store=None):
     @router.put("/purchase-digest/{department_id}")
     def update_purchase_digest(department_id: UUID, payload: DestinationWrite, actor: Admin):
         return purchase_digest.save_destination(store, actor, department_id, payload)
+
+    @router.get("/anomaly-alerts")
+    def anomaly_alerts(actor: Admin):
+        return read_alert_settings(store, actor)
+
+    @router.post("/anomaly-alerts/{department_id}")
+    def update_anomaly_alerts(department_id: UUID, payload: AnomalyRuleWrite, actor: Admin):
+        return save_alert_rule(store, actor, department_id, payload)
+
+    @router.post("/anomaly-alerts/{department_id}/preview")
+    def preview_anomaly_alerts(department_id: UUID, actor: Admin):
+        return preview_department_alerts(store, department_id, actor)
+
+    @router.post("/plans")
+    def update_monthly_plan(payload: MonthlyPlanWrite, actor: Admin):
+        return save_plan(store, actor, payload)
 
     @router.get("/operation-settings")
     def operation_settings(actor: Admin):

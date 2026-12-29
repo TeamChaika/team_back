@@ -19,6 +19,7 @@ from app.sync_indicator_filters import read_filters
 from app.web.balances import product_suggestions, read_balances
 from app.web.coverage import financial_scope_gaps, partial_days
 from app.web.employee_passwords import BUSY, STARTED, check_temporary_password, latest_reset
+from app.web.menu_engineering import read_menu_engineering
 from app.web.overview import read_overview
 from app.web.permissions import (
     ANALYTICS_SECTIONS,
@@ -525,18 +526,34 @@ class Repository:
         )
 
     def overview(
-        self, scope, start: date, end: date, granularity: str, *, live_bundle=None, trend_only=False
+        self,
+        scope,
+        start: date,
+        end: date,
+        granularity: str,
+        *,
+        live_bundle=None,
+        compare="previous",
+        trend_only=False,
     ):
         require_warehouse_section(scope, "overview")
         if scope.warehouse_restricted:
             return serial(
-                self.warehouse_sales.overview(scope, start, end, granularity, trend_only=trend_only)
+                self.warehouse_sales.overview(
+                    scope, start, end, granularity, trend_only=trend_only, compare=compare
+                )
             )
         with self.connection(repeatable=True) as db:
             result = read_overview(
-                db, scope, start, end, granularity, live_bundle=live_bundle, trend_only=trend_only
+                db, scope, start, end, granularity, live_bundle=live_bundle,
+                trend_only=trend_only, compare=compare,
             )
         return serial(result)
+
+    def menu_engineering(self, scope, start: date, end: date):
+        require_warehouse_section(scope, "sales")
+        with self.connection(repeatable=True) as db:
+            return serial(read_menu_engineering(db, scope, start, end))
 
     def sales(
         self,
