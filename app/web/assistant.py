@@ -655,7 +655,7 @@ class ModelClient:
         if response.status_code >= 400:
             logger.warning("Assistant provider HTTP %s", response.status_code)
             message = {
-                401: "Проверьте API-ключ помощника в настройках сервера.",
+                401: "Проверьте ключ API и настройки ИИ-помощника.",
                 402: "Недостаточно средств на API-балансе помощника.",
                 429: "Провайдер ИИ ограничил запросы. Проверьте лимит и API-баланс.",
             }.get(
@@ -719,7 +719,7 @@ async def answer_question(repo, store, scope, payload, settings, *, transport=No
     if payload.context.mode == "analytics" and os.getenv("RESTCONTROL_RUNTIME_MODE") == "tenant":
         raise HTTPException(403, "Аналитический помощник недоступен.")
     if not settings.configured:
-        raise HTTPException(503, "Помощник ещё не подключён. Проверьте настройки ИИ на сервере.")
+        raise HTTPException(503, "Помощник ещё не подключён. Проверьте настройки ИИ.")
     conversation_id, replay = await run_in_threadpool(
         store.reserve,
         scope,

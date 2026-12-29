@@ -20,6 +20,7 @@ from app.web.anomaly_alerts import (
     read_alert_settings,
     save_alert_rule,
 )
+from app.web.assistant_integration import TimewebWrite, read_timeweb, save_timeweb
 from app.web.auth import ACCESS_COOKIE, LoginLimiter
 from app.web.low_markup_reports import DestinationWrite, read_settings, save_destination
 from app.web.operation_settings import (
@@ -465,6 +466,14 @@ def create_admin_router(access, repo, web, store=None):
         return scope.user["id"]
 
     Admin = Annotated[UUID, Depends(admin)]
+
+    @router.get("/integrations/timeweb")
+    def timeweb_settings(actor: Admin, scope: Caller):
+        return read_timeweb(store.repo, web, scope.user)
+
+    @router.post("/integrations/timeweb")
+    def update_timeweb_settings(payload: TimewebWrite, actor: Admin, scope: Caller):
+        return save_timeweb(store, web, scope.user, payload)
 
     @router.get("/low-markup-reports")
     def low_markup_reports(actor: Admin):

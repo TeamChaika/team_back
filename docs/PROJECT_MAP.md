@@ -17,6 +17,7 @@
 | Сотрудники iiko, создание и сверка | [API и доступ](CODEMAPS/api-access.md) | [app/web/employees.py](../app/web/employees.py) |
 | Депозиты и права заведений | [API и доступ](CODEMAPS/api-access.md) | [app/web/deposits.py](../app/web/deposits.py) |
 | Помощник и история диалогов | [API и доступ](CODEMAPS/api-access.md) | [app/web/assistant.py](../app/web/assistant.py) |
+| Управление агентом Timeweb владельцем сети | [Настройка и первый выпуск](timeweb-ai.md) | [app/web/assistant_integration.py](../app/web/assistant_integration.py) |
 | Продажи, обзор, сегодняшние данные | [Аналитика](CODEMAPS/analytics.md) | [app/web/live_sales.py](../app/web/live_sales.py); складская история — [app/web/warehouse_sales.py](../app/web/warehouse_sales.py) |
 | Смена сейчас | [Контракт и включение](shift-now.md) | [app/web/shift_now.py](../app/web/shift_now.py) проверяет права `sales` и закрытие кассовых смен в доступных подразделениях. [Хранилище](../app/web/shift_last_known.py) сохраняет последние агрегаты iikoFront |
 | Telegram Mini App «Смена сейчас» | [Запуск и доступ](shift-now.md#telegram-mini-app) | [Команды бота](../app/documents/telegram_shift.py), [API сводки](../app/web/telegram_shift.py) |

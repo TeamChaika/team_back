@@ -24,6 +24,7 @@ class WebSettings(BaseSettings):
     )
     supabase_url: str = "https://your-supabase.example"
     auth_admin_key: SecretStr = SecretStr("")
+    assistant_encryption_key: SecretStr = SecretStr("")
     anon_key: SecretStr = SecretStr("")
     origin: str = "http://127.0.0.1:8013"
     secure_cookie: bool = False

@@ -32,7 +32,8 @@ from app.services.shared_reports import wait_for_collector
 from app.services.sync_jobs import SyncJobError
 from app.web.action_center import read_action_center
 from app.web.administration import create_admin_router
-from app.web.assistant import AssistantSettings, Message, answer_question
+from app.web.assistant import Message, answer_question
+from app.web.assistant_integration import can_manage_timeweb, current_settings
 from app.web.assistant_store import AssistantStore
 from app.web.auth import ACCESS_COOKIE, REFRESH_COOKIE, Auth, Login, LoginLimiter, login_candidates
 from app.web.commercial_invoices import create_commercial_invoices_router
@@ -515,6 +516,7 @@ def create_portal(
             "shift_now_enabled": bool(shift_now.venues(scope)),
             "sections": sections_for(scope.user),
             "can_manage": bool(scope.user.get("is_portal_admin")),
+            **({"can_manage_timeweb": True} if can_manage_timeweb(scope.user) else {}),
             "low_markup_reports_enabled": bool(scope.user.get("is_portal_admin")),
             "purchase_digest_enabled": bool(scope.user.get("is_portal_admin")),
             "anomaly_alerts_enabled": (
@@ -725,7 +727,7 @@ def create_portal(
 
     @app.get("/api/assistant/status")
     def assistant_status(scope: Access):
-        config = assistant_settings or AssistantSettings()
+        config = assistant_settings or current_settings(repo, web)
         return {
             "configured": config.configured,
             "provider": config.provider,
@@ -749,7 +751,7 @@ def create_portal(
             chats,
             scope,
             payload,
-            assistant_settings or AssistantSettings(),
+            assistant_settings or await run_in_threadpool(current_settings, repo, web),
             transport=assistant_transport,
         )
 
