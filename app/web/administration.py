@@ -12,6 +12,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from app.web.anomaly_alerts import (
+    AnomalyRuleWrite,
+    preview_department_alerts,
+    read_alert_settings,
+    save_alert_rule,
+)
 from app.web.low_markup_reports import DestinationWrite, read_settings, save_destination
 from app.web.operation_settings import (
     OperationSettingsWrite,
@@ -20,6 +26,7 @@ from app.web.operation_settings import (
     read_venue_settings,
     save_operation_settings,
 )
+from app.web.plans import MonthlyPlanWrite, save_plan
 from app.web.permissions import ANALYTICS_SECTIONS, SECTIONS, require_admin
 from app.web.repository import Scope, serial
 
@@ -450,6 +457,22 @@ def create_admin_router(access, repo, web, store=None):
     @router.post("/low-markup-reports/{department_id}")
     def update_low_markup_reports(department_id: UUID, payload: DestinationWrite, actor: Admin):
         return save_destination(store, actor, department_id, payload)
+
+    @router.get("/anomaly-alerts")
+    def anomaly_alerts(actor: Admin):
+        return read_alert_settings(store)
+
+    @router.post("/anomaly-alerts/{department_id}")
+    def update_anomaly_alerts(department_id: UUID, payload: AnomalyRuleWrite, actor: Admin):
+        return save_alert_rule(store, actor, department_id, payload)
+
+    @router.post("/anomaly-alerts/{department_id}/preview")
+    def preview_anomaly_alerts(department_id: UUID, actor: Admin):
+        return preview_department_alerts(store, department_id)
+
+    @router.post("/plans")
+    def update_monthly_plan(payload: MonthlyPlanWrite, actor: Admin):
+        return save_plan(store, actor, payload)
 
     @router.get("/operation-settings")
     def operation_settings(actor: Admin):

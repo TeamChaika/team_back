@@ -17,6 +17,7 @@ from app.core.config import Settings
 from app.sync_indicator_filters import read_filters
 from app.web.balances import product_suggestions, read_balances
 from app.web.coverage import partial_days
+from app.web.menu_engineering import read_menu_engineering
 from app.web.overview import read_overview
 from app.web.permissions import (
     ANALYTICS_SECTIONS,
@@ -405,14 +406,30 @@ class Repository:
             }
         )
 
-    def overview(self, scope, start: date, end: date, granularity: str, *, live_bundle=None):
+    def overview(
+        self,
+        scope,
+        start: date,
+        end: date,
+        granularity: str,
+        *,
+        live_bundle=None,
+        compare="previous",
+    ):
         require_warehouse_section(scope, "overview")
         if scope.warehouse_restricted:
             return serial(self.warehouse_sales.overview(scope, start, end, granularity))
         with self.connection(repeatable=True) as db:
             return serial(
-                read_overview(db, scope, start, end, granularity, live_bundle=live_bundle)
+                read_overview(
+                    db, scope, start, end, granularity, live_bundle=live_bundle, compare=compare
+                )
             )
+
+    def menu_engineering(self, scope, start: date, end: date):
+        require_warehouse_section(scope, "sales")
+        with self.connection(repeatable=True) as db:
+            return serial(read_menu_engineering(db, scope, start, end))
 
     def sales(
         self,

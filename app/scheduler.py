@@ -53,6 +53,7 @@ JOBS = (
     Job("purchase_impact", "Закупочные цены и недельное влияние", minute=0),
     Job("sales", "Продажи OLAP · вчера", 6, 0),
     Job("low_markup", "Отчёт по наценке · вчера", 9, 0),
+    Job("anomaly_alerts", "Алерты по аномалиям в Telegram", minute=50),
     Job("documents", "Накладные, списания и перемещения · вчера и сегодня", minute=10),
     Job("events", "События всех RMS · последние 7 дней", minute=20),
     Job("balances", "Остатки на складах", minute=30),
@@ -133,6 +134,10 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled"):
         from app.low_markup_delivery import run_reports
 
         run_reports(settings, yesterday, stop)
+    elif job.key == "anomaly_alerts":
+        from app.anomaly_alerts import run_anomaly_alerts
+
+        run_anomaly_alerts(settings, stop)
     elif job.key in {"sales", "sales_history"}:
         from app.sync_sales_history import synchronize_history
 

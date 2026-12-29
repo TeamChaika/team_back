@@ -26,6 +26,7 @@ from app.schemas.sales_drilldown import DiscountDetailsQuery
 from app.services.order_topology import read_topology
 from app.services.sales_drilldown import discount_details
 from app.services.sync_jobs import SyncJobError
+from app.web.action_center import read_action_center
 from app.web.administration import create_admin_router
 from app.web.assistant import AssistantSettings, Message, answer_question
 from app.web.assistant_store import AssistantStore
@@ -48,6 +49,7 @@ from app.web.permissions import (
     sections_for,
     warehouse_capabilities,
 )
+from app.web.plans import read_plans
 from app.web.profile import create_profile_router
 from app.web.repository import Repository, Scope, serial
 from app.web.settings import WebSettings
@@ -496,11 +498,15 @@ def create_portal(
         end: date,
         granularity: Literal["day", "week", "month"] = "day",
         include_archived: bool = False,
+        compare: Literal["previous", "yoy"] = "previous",
     ):
         scope = repo.analytics_scope(scope, include_archived)
         check_period(start, end)
-        if start.toordinal() <= (end - start).days + 1:
+        if compare == "previous" and start.toordinal() <= (end - start).days + 1:
             raise HTTPException(422, "Для выбранной даты невозможно определить предыдущий период.")
+        if compare == "yoy" and start.year <= 2000:
+            raise HTTPException(422, "Для выбранной даты невозможно определить прошлый год.")
+        extra = {"compare": compare} if compare != "previous" else {}
         if (
             live_sales
             and not scope.warehouse_restricted
@@ -508,10 +514,29 @@ def create_portal(
         ):
             bundle, metadata = live_sales.get(scope)
             return {
-                **repo.overview(scope, start, end, granularity, live_bundle=bundle),
+                **repo.overview(scope, start, end, granularity, live_bundle=bundle, **extra),
                 "live": metadata,
             }
-        return repo.overview(scope, start, end, granularity)
+        return repo.overview(scope, start, end, granularity, **extra)
+
+    @app.get("/api/menu-engineering")
+    def menu_engineering(
+        scope: Access,
+        start: date,
+        end: date,
+        include_archived: bool = False,
+    ):
+        scope = repo.analytics_scope(scope, include_archived)
+        check_period(start, end)
+        return repo.menu_engineering(scope, start, end)
+
+    @app.get("/api/action-center")
+    def action_center(request: Request, scope: Access):
+        return read_action_center(repo, scope, getattr(request.app.state, "documents", None))
+
+    @app.get("/api/plans")
+    def plans(scope: Access, month: str | None = None):
+        return read_plans(repo, scope, month)
 
     @app.get("/api/purchase-prices")
     def purchase_prices(
