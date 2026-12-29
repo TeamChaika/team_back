@@ -13,7 +13,7 @@ from pydantic import SecretStr
 from test_reference_sync import bundle as bundle
 from test_reference_sync import db as db
 
-from app import scheduler, sync_inventory
+from app import scheduler, sync_inventory, sync_references
 from app.documents import catalog_sync
 from app.services import sync_jobs
 from app.sync_references import LOCK_ID, SyncError, reference_lock, shared_report_lock
@@ -143,7 +143,7 @@ def test_persistent_lock_keeps_fallback_and_hides_unknown_holder(
         return False
 
     monkeypatch.setattr(stop, "wait", advance)
-    monkeypatch.setattr(sync_inventory, "monotonic", lambda: elapsed, raising=False)
+    monkeypatch.setattr(sync_references, "monotonic", lambda: elapsed)
     db.execute("SET LOCAL application_name='private-caller-test'")
     with reference_lock(db), caplog.at_level(logging.INFO):
         scheduler.run_due(db, settings, stop, now=SLOT)
@@ -164,19 +164,19 @@ def test_already_stopping_never_starts_a_free_catalog(catalog):
 
 
 def test_cancellation_after_acquisition_releases_the_lock(db, catalog, monkeypatch):
-    from contextlib import contextmanager
-
     settings, events = catalog
     stop = Event()
 
-    @contextmanager
-    def concurrent_stop(connection):
-        with reference_lock(connection):
-            stop.set()
-            yield
+    acquire = sync_references._try_lock
 
-    monkeypatch.setattr(sync_inventory, "reference_lock", concurrent_stop)
+    def concurrent_stop(connection, query):
+        assert acquire(connection, query)
+        stop.set()
+        return True
+
+    monkeypatch.setattr(sync_references, "_try_lock", concurrent_stop)
     with pytest.raises(SyncError, match="scheduled_sync_interrupted"):
         scheduler.run_job(JOB, SLOT, settings, stop)
+    monkeypatch.setattr(sync_references, "_try_lock", acquire)
     with reference_lock(db):
         assert events == []

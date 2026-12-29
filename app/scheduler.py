@@ -14,7 +14,7 @@ import psycopg
 
 from app.core.config import BACKEND_DIR, Settings
 from app.document_schedule import DocumentRetry, sync_documents
-from app.sync_references import SyncError
+from app.sync_references import SyncError, sync_lock_scope
 from app.web.coverage import ZONE
 
 log = logging.getLogger(__name__)
@@ -138,6 +138,11 @@ class CaptureStop:
 
 
 def run_job(job, slot, settings, stop, *, namespace="scheduled", progress_db=None):
+    with sync_lock_scope(job.key, stop if namespace == "scheduled" else None):
+        return _run_job(job, slot, settings, stop, namespace, progress_db)
+
+
+def _run_job(job, slot, settings, stop, namespace, progress_db):
     # All existing loaders take the same database advisory lock and release iiko tokens.
     from app.services.sync_jobs import ROOT
 
@@ -171,9 +176,9 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled", progress_db=Non
             if stop.is_set():
                 raise SyncError("scheduled_sync_interrupted")
             end = min(first + timedelta(days=6), yesterday)
-            # A live report can hold a shared lock between weekly batches.
-            # Only retry a denied reference_lock, before the next iiko read.
-            for attempt in range(5):
+            # Scheduled batches already wait inside the lock. Preserve manual backoff.
+            attempts = 1 if namespace == "scheduled" else 5
+            for attempt in range(attempts):
                 try:
                     result = synchronize_history(
                         settings,
@@ -186,7 +191,7 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled", progress_db=Non
                     )
                     break
                 except SyncError as error:
-                    if str(error) != "sync_already_running" or attempt == 4:
+                    if str(error) != "sync_already_running" or attempt + 1 == attempts:
                         raise
                     if stop.wait(2**attempt):
                         raise SyncError("scheduled_sync_interrupted") from None
@@ -230,8 +235,7 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled", progress_db=Non
         from app.documents.catalog_sync import refresh_after_inventory
         from app.sync_inventory import synchronize_inventory
 
-        options = {"lock_stop": stop} if job.key == "products" and namespace == "scheduled" else {}
-        synchronize_inventory(settings, API, day, root / f"{job.key}.json", job=job.key, **options)
+        synchronize_inventory(settings, API, day, root / f"{job.key}.json", job=job.key)
         if job.key != "assembly_charts":
             refresh_after_inventory()
     elif job.key == "cash_shifts":

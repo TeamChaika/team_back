@@ -53,7 +53,7 @@ def test_sales_history_continues_after_each_prefetch_cleanup(monkeypatch, tmp_pa
     assert prepared_after == [60]
 
 
-def test_sales_lock_contention_at_last_window_does_not_repeat_first_56_days(
+def test_manual_sales_lock_contention_at_last_window_does_not_repeat_first_56_days(
     monkeypatch, tmp_path
 ):
     from app import sync_sales_history as history
@@ -73,7 +73,9 @@ def test_sales_lock_contention_at_last_window_does_not_repeat_first_56_days(
         return {"status": "succeeded"}
 
     monkeypatch.setattr(history, "synchronize_history", capture)
-    scheduler.run_job(scheduler.Job("sales_history", "History", 2), slot, None, stop)
+    scheduler.run_job(
+        scheduler.Job("sales_history", "History", 2), slot, None, stop, namespace="manual"
+    )
     assert len(calls) == 10
     assert len(set(calls[:9])) == 9
     assert calls[-1] == calls[-2] == (slot.date() - timedelta(days=4), slot.date() - timedelta(1))
@@ -89,7 +91,7 @@ def test_sales_lock_contention_at_last_window_does_not_repeat_first_56_days(
         ("sales_history_day_not_committed", False, "sales_history_day_not_committed", []),
     ],
 )
-def test_sales_lock_retry_is_bounded_and_only_for_lock_denial(
+def test_manual_sales_lock_retry_is_bounded_and_only_for_lock_denial(
     monkeypatch, tmp_path, code, cancel, expected, waits
 ):
     from app import sync_sales_history as history
@@ -106,7 +108,9 @@ def test_sales_lock_retry_is_bounded_and_only_for_lock_denial(
 
     monkeypatch.setattr(history, "synchronize_history", capture)
     with pytest.raises(scheduler.SyncError, match=f"^{expected}$"):
-        scheduler.run_job(scheduler.Job("sales", "Daily", 6), datetime.now(UTC), None, stop)
+        scheduler.run_job(
+            scheduler.Job("sales", "Daily", 6), datetime.now(UTC), None, stop, namespace="manual"
+        )
     assert delays == waits
     assert len(calls) == (1 if cancel else 1 + len(waits))
 
@@ -138,7 +142,7 @@ def test_document_batch_prepares_once_after_all_days(monkeypatch, tmp_path, job_
     assert prepared_after == [expected_days]
 
 
-def test_document_lock_contention_retries_same_day_without_replaying_previous(
+def test_manual_document_lock_contention_retries_same_day_without_replaying_previous(
     monkeypatch, tmp_path
 ):
     from app import sync_invoices
@@ -158,7 +162,7 @@ def test_document_lock_contention_retries_same_day_without_replaying_previous(
 
     monkeypatch.setattr(sync_invoices, "synchronize_histories", capture)
     slot = datetime.now(scheduler.ZONE)
-    scheduler.run_job(scheduler.Job("documents", "Docs"), slot, None, stop)
+    scheduler.run_job(scheduler.Job("documents", "Docs"), slot, None, stop, namespace="manual")
     assert calls == [slot.date() - timedelta(days=1), slot.date(), slot.date()]
     assert waits == [1]
 

@@ -3,13 +3,9 @@
 import argparse
 import hashlib
 import json
-import logging
-from contextlib import ExitStack, contextmanager
 from datetime import UTC, date, datetime, timedelta
 from itertools import islice
 from pathlib import Path
-from threading import Event
-from time import monotonic
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -34,7 +30,6 @@ from app.services.iiko_writeoffs import read_writeoffs
 from app.services.read_completion import ReadCompletion, complete_read
 from app.snapshot_archive import load_snapshot_payload
 from app.sync_references import (
-    LOCK_ID,
     Source,
     SyncError,
     append_snapshot,
@@ -44,8 +39,6 @@ from app.sync_references import (
     register_sources,
 )
 from app.sync_scope import filter_documents, load_scope, skipped
-
-log = logging.getLogger(__name__)
 
 RESOURCES = ("product_groups", "products", "incoming_invoices", "writeoffs", "assembly_charts")
 JOB_RESOURCES = {
@@ -520,55 +513,6 @@ def restore_snapshots(
     return snapshots
 
 
-def _observed_lock_holders(db):
-    # Best-effort snapshot after a failed try. Do not log arbitrary application
-    # names, client addresses, SQL, connection strings or backend identifiers.
-    try:
-        rows = db.execute(
-            "SELECT DISTINCT CASE WHEN a.application_name IN "
-            "('chaika-indicators','chaika-live-sales','chaika-shift-now','chaika-inventory-sync') "
-            "THEN a.application_name WHEN l.mode='ShareLock' THEN 'other-shared' "
-            "ELSE 'other-exclusive' END FROM pg_locks l "
-            "LEFT JOIN pg_stat_activity a ON a.pid=l.pid "
-            "WHERE l.locktype='advisory' AND l.granted AND l.objsubid=1 "
-            "AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()) "
-            "AND ((l.classid::bigint << 32) + l.objid::bigint)=%s ORDER BY 1",
-            (LOCK_ID,),
-        ).fetchall()
-    except psycopg.Error:
-        return "unavailable"
-    return ",".join(row[0] for row in rows) or "released"
-
-
-@contextmanager
-def _scheduled_catalog_lock(db, stop: Event):
-    # Non-blocking probes on this same autocommit connection keep new report
-    # readers out of a lock queue. Retry only entry, never the caller's work.
-    with ExitStack() as stack:
-        deadline = monotonic() + 15
-        first_conflict = True
-        while not stop.is_set():
-            try:
-                stack.enter_context(reference_lock(db))
-                break
-            except SyncError as error:
-                if str(error) != "sync_already_running":
-                    raise
-                if first_conflict:
-                    first_conflict = False
-                    log.info(
-                        "Products sync waiting for lock, observed %s", _observed_lock_holders(db)
-                    )
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise
-                if stop.wait(min(0.25, remaining)):
-                    raise SyncError("scheduled_sync_interrupted") from None
-        if stop.is_set():
-            raise SyncError("scheduled_sync_interrupted")
-        yield
-
-
 def synchronize_inventory(
     settings: Settings,
     api_url: str,
@@ -577,7 +521,6 @@ def synchronize_inventory(
     resume_run: UUID | None = None,
     *,
     job: str = "inventory",
-    lock_stop: Event | None = None,
 ) -> dict:
     if job not in JOB_RESOURCES:
         raise SyncError("inventory_job_invalid")
@@ -593,11 +536,7 @@ def synchronize_inventory(
             connect_timeout=10,
             application_name="chaika-inventory-sync",
         ) as db,
-        (
-            _scheduled_catalog_lock(db, lock_stop)
-            if job == "products" and lock_stop is not None
-            else reference_lock(db)
-        ),
+        reference_lock(db),
     ):
         scope = load_scope(db)
         if scope.empty:

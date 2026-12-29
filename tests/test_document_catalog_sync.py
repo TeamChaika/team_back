@@ -158,8 +158,10 @@ def test_inventory_scheduler_requires_document_catalog_refresh(
 
     stop = Event()
 
-    def inventory(settings, *args, job, lock_stop=None):
-        assert lock_stop is (stop if job == "products" and namespace == "scheduled" else None)
+    def inventory(settings, *args, job):
+        from app.sync_references import scheduled_lock_wait_enabled
+
+        assert scheduled_lock_wait_enabled() == (namespace == "scheduled")
         assert job == job_key
         assert settings is analytics_settings
         calls.append("inventory")

@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from psycopg.types.json import Jsonb
 
-from app.sync_references import SyncError
+from app.sync_references import SyncError, scheduled_lock_wait_enabled
 
 RESOURCES = ("incoming_invoices", "writeoffs", "outgoing_invoices", "transfers")
 
@@ -87,17 +87,17 @@ def sync_documents(db, job, slot, start, end, settings, api, root, stop):
             raise SyncError("scheduled_sync_interrupted")
         if not resources:
             continue
-        # A live report can briefly hold the shared lock between two dates.
-        # Contention precedes any export. Never repeat a request of unknown outcome.
+        # Scheduled dates already wait inside the lock. Preserve manual backoff.
         requests = [HistoryRequest(r, root / f"{day}-{r}.json") for r in resources]
-        for attempt in range(5):
+        attempts = 1 if scheduled_lock_wait_enabled() else 5
+        for attempt in range(attempts):
             try:
                 reports = synchronize_histories(
                     settings, api, day, day, requests, stop, isolate_day=True
                 )
                 break
             except SyncError as error:
-                if str(error) != "sync_already_running" or attempt == 4:
+                if str(error) != "sync_already_running" or attempt + 1 == attempts:
                     raise
                 if stop.wait(2**attempt):
                     raise SyncError("scheduled_sync_interrupted") from None
