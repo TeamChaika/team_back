@@ -26,8 +26,8 @@ from app.web.operation_settings import (
     read_venue_settings,
     save_operation_settings,
 )
-from app.web.plans import MonthlyPlanWrite, save_plan
 from app.web.permissions import ANALYTICS_SECTIONS, SECTIONS, require_admin
+from app.web.plans import MonthlyPlanWrite, save_plan
 from app.web.repository import Scope, serial
 
 
