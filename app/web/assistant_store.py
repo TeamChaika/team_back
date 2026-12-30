@@ -26,7 +26,17 @@ def access_hash(scope):
 
 def same_context(stored, current):
     # Conversations created before analytics used purchase mode implicitly.
-    return {"mode": "purchases", "recent_period": None, **stored} == current
+    defaults = {
+        "mode": "purchases",
+        "recent_period": None,
+        "warehouse_store": None,
+        "warehouse_product": None,
+        "direction": "all",
+        "threshold": 0,
+        "warehouse_departments": [],
+        "warehouse_sort": "lot_desc",
+    }
+    return defaults | stored == defaults | current
 
 
 class AssistantStore:

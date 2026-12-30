@@ -17,6 +17,8 @@
 | Сотрудники iiko, создание и сверка | [API и доступ](CODEMAPS/api-access.md) | [app/web/employees.py](../app/web/employees.py) |
 | Депозиты и права заведений | [API и доступ](CODEMAPS/api-access.md) | [app/web/deposits.py](../app/web/deposits.py) |
 | Помощник и история диалогов | [API и доступ](CODEMAPS/api-access.md) | [app/web/assistant.py](../app/web/assistant.py) |
+| Итоги, отклонения и рекомендации | [Формат ответов](../app/web/assistant_answers.py) | [Проведённые списания, доля выручки и сравнение](../app/web/assistant_writeoffs.py) |
+| Сводка владельца и шесть направлений анализа | [Права, методика и проверка](timeweb-ai.md#анализ-бизнеса) | [Приоритеты](../app/web/assistant_briefing.py), [закупки](../app/web/assistant_warehouse.py), [финансы, официанты и смена](../app/web/assistant_business.py), [документы](../app/web/assistant_documents.py) |
 | Управление агентом Timeweb владельцем сети | [Настройка и первый выпуск](timeweb-ai.md) | [app/web/assistant_integration.py](../app/web/assistant_integration.py) |
 | Продажи, обзор, сегодняшние данные | [Аналитика](CODEMAPS/analytics.md) | [app/web/live_sales.py](../app/web/live_sales.py); складская история — [app/web/warehouse_sales.py](../app/web/warehouse_sales.py) |
 | Смена сейчас | [Контракт и включение](shift-now.md) | [app/web/shift_now.py](../app/web/shift_now.py) проверяет права `sales` и закрытие кассовых смен в доступных подразделениях. [Хранилище](../app/web/shift_last_known.py) сохраняет последние агрегаты iikoFront |

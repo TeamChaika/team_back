@@ -197,3 +197,28 @@ def test_native_pending_counts_require_action_at_selected_side(service):
     revoked = pending(RECEIVER, (TARGET, SOURCE), "transfers", "writeoffs")
     assert revoked["total"] == 1 and not revoked["transfers_available"]
     assert service.provider.sends == []
+
+
+def test_assistant_native_control_read_only_uses_per_kind_grants(service):
+    from datetime import datetime, timedelta
+
+    from app.web.assistant_documents import _documents
+    from app.web.coverage import ZONE
+
+    create(service)
+    receive(service, create(service))
+    act(service, create(service))
+    create(service, "writeoff", reason="Reason", reason_id=1)
+    day = datetime.now(ZONE).date()
+    scope = _scope("transfers", "writeoffs", stores=(TARGET, SOURCE))
+    with service.database.connection(readonly=True) as db:
+        result = _documents(db, scope, "waybill", day - timedelta(days=1), day)
+        assert result["total"] == 3 and result["flagged"] == 1
+        assert result["pending"] == 2
+        assert any(row["quantity_differences"] for row in result["examples"])
+        assert all("auto_receipt_due_at" in row for row in result["examples"])
+        assert all("creator" not in row and "comment" not in row for row in result["examples"])
+        assert _documents(db, scope, "writeoff", day - timedelta(days=1), day)["total"] == 1
+        limited = replace(scope, store_ids=(TARGET,))
+        assert _documents(db, limited, "writeoff", day, day) == {"available": False}
+    assert service.provider.sends == []

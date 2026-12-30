@@ -32,7 +32,9 @@ from app.services.shared_reports import wait_for_collector
 from app.services.sync_jobs import SyncJobError
 from app.web.action_center import read_action_center
 from app.web.administration import create_admin_router
-from app.web.assistant import Message, answer_question
+from app.web.assistant import Context as AssistantContext
+from app.web.assistant import DataTools, Message, answer_question
+from app.web.assistant_briefing import daily_briefing
 from app.web.assistant_integration import can_manage_timeweb, current_settings
 from app.web.assistant_store import AssistantStore
 from app.web.auth import ACCESS_COOKIE, REFRESH_COOKIE, Auth, Login, LoginLimiter, login_candidates
@@ -725,6 +727,24 @@ def create_portal(
             **({"kind": kind} if kind != "all" else {}),
         )
 
+    def assistant_services(request):
+        service = getattr(request.app.state, "documents", None)
+        return dict(
+            live_sales=live_sales, indicators=indicators, shifts=shift_now,
+            documents=service if web.documents_enabled and hasattr(service, "database") else None,
+        )
+
+    @app.get("/api/assistant/briefing")
+    async def assistant_briefing(scope: Access, request: Request):
+        if os.getenv("RESTCONTROL_RUNTIME_MODE") == "tenant":
+            raise HTTPException(404, "Раздел недоступен.")
+        data = DataTools(
+            repo, scope, AssistantContext(mode="analytics"), **assistant_services(request)
+        )
+        result = await run_in_threadpool(daily_briefing, data)
+        await data.fresh_scope()
+        return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+
     @app.get("/api/assistant/status")
     def assistant_status(scope: Access):
         config = assistant_settings or current_settings(repo, web)
@@ -753,6 +773,7 @@ def create_portal(
             payload,
             assistant_settings or await run_in_threadpool(current_settings, repo, web),
             transport=assistant_transport,
+            **assistant_services(request),
         )
 
     @app.post("/api/discount-details")
