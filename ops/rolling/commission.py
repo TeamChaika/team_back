@@ -22,7 +22,7 @@ def drop(service):
     return Path("/etc/systemd/system") / (service + ".service.d") / "90-chaika-rolling.conf"
 
 
-def install():
+def install(changed):
     for service, (original, _) in SERVICES.items():
         cmd = r.run("systemctl", "show", service + ".service", "-p", "ExecStart", "--value")
         r.check(f"systemd-socket-proxyd 127.0.0.1:{original}" in cmd, "unexpected original route")
@@ -45,11 +45,12 @@ def install():
             "existing connections did not drain",
         )
         # Only the bridge changes, its listening socket remains open in systemd.
+        changed.append(service)
         r.run("systemctl", "restart", service + ".service")
         r.check(r.run("systemctl", "is-active", service + ".socket") == "active", "socket failure")
 
 
-def restore(legacy):
+def restore(legacy, changed):
     if r.inspect(WORKER)["State"]["Running"]:
         r.docker("stop", "-t", "-1", WORKER, timeout=160)
     if not r.inspect(legacy["id"])["State"]["Running"]:
@@ -61,7 +62,7 @@ def restore(legacy):
     for service in SERVICES:
         drop(service).unlink(missing_ok=True)
     r.run("systemctl", "daemon-reload")
-    for service in SERVICES:
+    for service in changed:
         r.run("systemctl", "restart", service + ".service")
     print("Original service restored", flush=True)
 
@@ -120,8 +121,9 @@ def main():
         if sys.argv[1:] != ["--apply"]:
             return
         r.check(all(not drop(x).exists() for x in SERVICES), "unexpected existing drop-in")
+        changed = []
         try:
-            install()
+            install(changed)
             print("Gateway online, old ports drained", flush=True)
             r.check(r.stable(lambda: not connections(18110), attempts=20, pause=0.25), "old in use")
             r.check(r.on_edge(state), "edge failed")
@@ -133,7 +135,7 @@ def main():
             (r.ROOT / "commissioned").touch()
             print("Single scheduler and shared collector ready", flush=True)
         except Exception:
-            restore(legacy)
+            restore(legacy, changed)
             raise
 
 

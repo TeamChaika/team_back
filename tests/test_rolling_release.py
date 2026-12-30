@@ -136,3 +136,21 @@ def test_edge_targets_match_private_dashboard_ports(monkeypatch):
         (18254, "/api/ready", 404),
         (18255, "/status", 200),
     ]
+
+
+@pytest.mark.parametrize("switched", [[], ["chaika-dashboard-ingress"]])
+def test_cancelled_handover_preserves_unswitched_connections(monkeypatch, tmp_path, switched):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "release", r)
+    from ops.rolling import commission as c
+
+    restarts = []
+    monkeypatch.setattr(c, "drop", lambda item: tmp_path / item)
+    monkeypatch.setattr(r, "stable", lambda check: True)
+    monkeypatch.setattr(r, "inspect", lambda name: {"State": {"Running": name == "legacy"}})
+    monkeypatch.setattr(
+        r, "run", lambda *args: restarts.append(args[2]) if args[1] == "restart" else None
+    )
+    c.restore({"id": "legacy"}, switched)
+    assert restarts == [item + ".service" for item in switched]
