@@ -26,6 +26,13 @@ from app.web.assistant_periods import (
     sales_scope,
     with_alternative,
 )
+from app.web.assistant_procurement import (
+    PurchaseVolume,
+    annual_or_volume,
+    purchase_volume,
+    year_to_date,
+)
+from app.web.assistant_purchase_answer import VOLUME_ACTION, VOLUME_RULES, purchase_reply
 from app.web.assistant_sales import REVENUE_ACTION, revenue_question, revenue_reply, sales_summary
 from app.web.assistant_store import access_hash
 from app.web.assistant_warehouse import warehouse_history, warehouse_prices
@@ -259,6 +266,15 @@ ANALYTICS_TOOLS = [
 ]
 
 BUSINESS = {
+    "purchase_volume": (
+        PurchaseVolume,
+        "All processed purchase invoices for ONE product and date range, including entire years. "
+        "Use for total purchased weight/quantity, spend, weighted unit price and recipients. "
+        "query=product words or SKU. group_by=venues for which restaurant, stores for warehouses, "
+        "suppliers for external vendors, months/years for trends. compare=none unless requested, "
+        "month/year for previous calendar month/year, custom for explicit comparison dates. "
+        "Leave unused filters and compare dates empty. Never invent a venue or supplier.",
+    ),
     "warehouse_prices": (
         WarehouseSearch,
         "Dashboard purchases by warehouse. For the page's "
@@ -309,7 +325,7 @@ BUSINESS = {
     ),
 }
 EXTRA_TOOLS = {k: tool(k, description, schema) for k, (schema, description) in BUSINESS.items()}
-WAREHOUSE_TOOLS = {"warehouse_prices", "warehouse_history"}
+WAREHOUSE_TOOLS = {"warehouse_prices", "warehouse_history", "purchase_volume"}
 ALL_TOOLS = [*TOOLS, *ANALYTICS_TOOLS, *EXTRA_TOOLS.values()]
 TOOL_SCHEMAS = {
     **{k: schema for k, (schema, _) in BUSINESS.items()},
@@ -359,7 +375,7 @@ INSTRUCTIONS = """Ты помощник по закупочным ценам с�
 
 
 BUSINESS_RULES = """
-Доступны только перечисленные в запросе источники. Периоды отчётов до 31 дня.
+Доступны только перечисленные в запросе источники. Периоды до 31 дня, кроме purchase_volume.
 Если расходы не внесены, скажи «Операционная прибыль не подтверждена». Не подменяй пропуски нулями.
 Отличай валовую прибыль от операционной. Объясняй вклад изменений выручки, себестоимости и статей.
 Скидки и возвраты конкретного официанта бери из waiter_metrics, не из общих сумм ресторана.
@@ -422,6 +438,8 @@ class DataTools:
         self.repo, self.scope, self.context = repo, scope, context
         self.today = today or datetime.now(ZONE).date()
         self.window = requested_window(question, self.today)
+        self.annual_window = year_to_date(question, self.today)
+        self.volume_question = annual_or_volume(question)
         self.general_revenue = revenue_question(question)
         self.shifts, self.live_sales = shifts, live_sales
         self.indicators, self.documents = indicators, documents
@@ -456,6 +474,12 @@ class DataTools:
             return []
         allowed = set(sections_for(scope.user))
         names = []
+        if {"invoices", "purchase-prices"} <= allowed and (
+            self.context.mode == "analytics"
+            or self.context.kind == "warehouse"
+            or self.volume_question
+        ):
+            names.append("purchase_volume")
         if "purchase-prices" in allowed and self.context.kind == "warehouse":
             names.append("warehouse_prices")
             if self.lots:
@@ -479,6 +503,8 @@ class DataTools:
 
     def available_tools(self, allow_product_tools: bool) -> list[dict]:
         business = [EXTRA_TOOLS[k] for k in self.business_tools(self.scope)]
+        if self.volume_question and EXTRA_TOOLS["purchase_volume"] in business:
+            return [EXTRA_TOOLS["purchase_volume"]]
         if self.context.mode != "analytics":
             if self.context.kind == "warehouse":
                 return business
@@ -524,7 +550,11 @@ class DataTools:
             raise HTTPException(
                 422, "Помощник передал некорректные параметры. Уточните вопрос."
             ) from exc
-        args = normalize_period(args, self.window, self.today)
+        if name == "purchase_volume" and self.annual_window:
+            first, last = self.annual_window
+            args = args.model_copy(update={"start": first, "end": last})
+        else:
+            args = normalize_period(args, self.window, self.today)
         fresh = await self.fresh_scope()
         allowed = set(sections_for(fresh.user))
         cache_key = name, args.model_dump_json()
@@ -594,6 +624,7 @@ class DataTools:
                 "items": [{"text": r["text"], "priority": r["priority"]} for r in report["items"]],
             }
         reader = {
+            "purchase_volume": purchase_volume,
             "warehouse_prices": warehouse_prices,
             "warehouse_history": warehouse_history,
             "operating_result": operating_result,
@@ -1078,6 +1109,11 @@ async def answer_question(repo, store, scope, payload, settings, *, transport=No
                     )
                 instructions += WAREHOUSE_RULES
             instructions += response_rules(payload.context, today)
+            if "purchase_volume" in data_tools.business_tools(scope):
+                instructions += VOLUME_RULES
+                if data_tools.annual_window:
+                    first, last = data_tools.annual_window
+                    instructions += f"\nПериод для закупок с {first} по {last} включительно."
             if data_tools.window:
                 first, last = data_tools.window
                 instructions += f"\nЗапрошенный период по Москве с {first} по {last} включительно."
@@ -1124,6 +1160,9 @@ async def answer_question(repo, store, scope, payload, settings, *, transport=No
                     ):
                         executive_report = result
                         action_prompt, format_reply = REVENUE_ACTION, revenue_reply
+                    if name == "purchase_volume" and calls_used == 0 and len(calls) == 1:
+                        executive_report = result
+                        action_prompt, format_reply = VOLUME_ACTION, purchase_reply
                     client.tool_result(inputs, call_id, result)
                     calls_used += 1
             else:
