@@ -154,3 +154,63 @@ def test_cancelled_handover_preserves_unswitched_connections(monkeypatch, tmp_pa
     )
     c.restore({"id": "legacy"}, switched)
     assert restarts == [item + ".service" for item in switched]
+
+
+def test_drain_includes_pid_for_docker_top_and_preserves_old_nginx_workers(monkeypatch):
+    def top(*args):
+        assert args == ("top", r.EDGE, "-eo", "pid,args")
+        return "PID COMMAND\n12 nginx: worker process is shutting down"
+
+    monkeypatch.setattr(r, "docker", top)
+    assert not r.drain_ok("green")
+
+
+def test_slots_budget_database_connections_for_background_jobs():
+    for slot in ("blue", "green", "worker"):
+        settings = r.runtime_env({"CHAIKA_WEB_DB_POOL_MAX_SIZE": "8"}, slot)
+        assert settings["CHAIKA_WEB_DB_POOL_MIN_SIZE"] == "1"
+        assert settings["CHAIKA_WEB_DB_POOL_MAX_SIZE"] == ("2" if slot == "worker" else "4")
+    assert r.runtime_env({"CHAIKA_WEB_DB_POOL_MAX_SIZE": "3"}, "green")[
+        "CHAIKA_WEB_DB_POOL_MAX_SIZE"
+    ] == "3"
+
+
+@pytest.mark.parametrize("route,drained", [(False, True), (True, False), (True, True)])
+def test_only_stop_the_drained_nonserving_slot(monkeypatch, route, drained):
+    calls = []
+    row = {
+        "Id": "old",
+        "State": {"Running": True},
+        "Config": {"Labels": {"chaika.slot": "green"}},
+    }
+    monkeypatch.setattr(r, "inspect", lambda name: row if name == r.PREFIX + "green" else None)
+    monkeypatch.setattr(r, "route_is", lambda state: route)
+    monkeypatch.setattr(r, "drain_ok", lambda slot: slot == "green" and drained)
+    monkeypatch.setattr(r, "docker", lambda *args, **kw: calls.append(args))
+    r.retire_idle({"slot": "blue"})
+    assert calls == ([("stop", "-t", "-1", "old")] if route and drained else [])
+
+
+def test_rollback_starts_parked_slot_before_readiness(tmp_path, monkeypatch):
+    old = {"slot": "green", "back": "b" * 40, "front": "a" * 40}
+    previous = old | {"slot": "blue", "back": "c" * 40}
+    monkeypatch.setattr(r, "ROOT", tmp_path)
+    monkeypatch.setattr(r, "WWW", tmp_path)
+    monkeypatch.setattr(r, "STATE", tmp_path / "active.json")
+    r.save(r.STATE, old)
+    r.save(tmp_path / "previous.json", previous)
+    (tmp_path / old["front"]).mkdir()
+    (tmp_path / old["front"] / "index.html").touch()
+    actions = []
+    row = {
+        "Id": "standby",
+        "State": {"Running": False},
+        "Config": {"Labels": {"chaika.version": previous["back"], "chaika.slot": "blue"}},
+    }
+    monkeypatch.setattr(r, "inspect", lambda name: row)
+    monkeypatch.setattr(r, "docker", lambda *args: actions.append(args))
+    monkeypatch.setattr(r, "promote", lambda a, b: actions.append(("promote", b["slot"])))
+    r.rollback()
+    assert actions == [("start", "standby"), ("promote", "blue")]
+    assert r.active() == previous
+    assert (tmp_path / "hold").exists()

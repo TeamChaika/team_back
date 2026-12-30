@@ -99,6 +99,13 @@ def runtime_env(src, role):
         result.update(CHAIKA_RUNTIME_ROLE="worker")
     else:
         raise ValueError("invalid runtime role")
+    if role in PORT or role == "worker":
+        # The Dashboard PgBouncer pool has 12 sessions. Leave capacity for direct
+        # connections (leader, heartbeat and sync jobs), even during handover.
+        cap = 2 if role == "worker" else 4
+        key = "CHAIKA_WEB_DB_POOL_MAX_SIZE"
+        result["CHAIKA_WEB_DB_POOL_MIN_SIZE"] = "1"
+        result[key] = str(min(int(result.get(key, cap)), cap))
     return result
 
 
@@ -405,7 +412,7 @@ def bootstrap(base, rev, front):
 
 def drain_ok(slot):
     # Old nginx processes must finish before the inactive slot can be reused.
-    pids = docker("top", EDGE, "-eo", "args")
+    pids = docker("top", EDGE, "-eo", "pid,args")
     if "shutting down" in pids:
         return False
     pid = inspect(EDGE)["State"]["Pid"]
@@ -413,6 +420,19 @@ def drain_ok(slot):
     return not any(
         x.split()[1].endswith(f":{int(PORT[slot]):04X}") and x.split()[3] == "01" for x in tcp
     )
+
+
+def retire_idle(state):
+    # Keep the container for rollback, release its database sessions only after
+    # every old nginx worker has finished. The next timer run retries slow drains.
+    slot = "green" if state["slot"] == "blue" else "blue"
+    row = inspect(PREFIX + slot)
+    if not row or not row["State"]["Running"]:
+        return
+    check(row["Config"]["Labels"].get("chaika.slot") == slot, "unmanaged container")
+    if route_is(state) and drain_ok(slot):
+        docker("stop", "-t", "-1", row["Id"], timeout=145)
+        print("Drained", slot)
 
 
 def replace_idle(slot, state, row, sha):
@@ -472,6 +492,9 @@ def rollback():
     )
     check((WWW / new["front"] / "index.html").is_file(), "previous UI missing")
     (ROOT / "hold").touch()
+    check(row["Config"]["Labels"].get("chaika.slot") == new["slot"], "unmanaged container")
+    if not row["State"]["Running"]:
+        docker("start", row["Id"])
     promote(old, new)
     save(ROOT / "previous.json", old)
     save(STATE, new)
@@ -510,7 +533,10 @@ def main():
         elif args.action == "status":
             status()
         elif args.action == "rollback":
-            rollback()
+            try:
+                rollback()
+            finally:
+                retire_idle(active())
         elif args.action == "boot":
             # Docker startup can race --network container:... after host reboot.
             check((ROOT / "commissioned").exists(), "not commissioned")
@@ -522,7 +548,10 @@ def main():
         else:
             check((ROOT / "commissioned").exists(), "not commissioned")
             if not (ROOT / "hold").exists():
-                reconcile(args.action == "rotate")
+                try:
+                    reconcile(args.action == "rotate")
+                finally:
+                    retire_idle(active())
 
 
 if __name__ == "__main__":
