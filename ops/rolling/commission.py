@@ -5,7 +5,7 @@ from pathlib import Path
 
 import release as r
 
-SERVICES = {"chaika-back-site-ingress": (18110, 18114), "chaika-dashboard-ingress": (18112, 18115)}
+SERVICES = {"chaika-back-site-ingress": (18110, 18254), "chaika-dashboard-ingress": (18112, 18255)}
 WORKER = r.PREFIX + "worker"
 
 

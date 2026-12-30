@@ -117,3 +117,22 @@ def test_worker_and_collector_share_snapshots_without_copying_secrets(monkeypatc
         assert "type=volume,source=chaika-sync-private,target=/app/.local" in args
     else:
         assert not any("chaika-sync-private" in arg for arg in args)
+
+
+def test_edge_targets_match_private_dashboard_ports(monkeypatch):
+    visits = []
+    monkeypatch.setattr(r, "route_is", lambda state: True)
+
+    def visit(port, path, status=200):
+        visits.append((port, path, status))
+        return True
+
+    monkeypatch.setattr(r, "probe", visit)
+    assert r.on_edge({"slot": "blue"})
+    # Events already uses 18114 and 18115 on this host.
+    assert visits == [
+        (18254, "/api/health", 200),
+        (18254, "/api/me", 401),
+        (18254, "/api/ready", 404),
+        (18255, "/status", 200),
+    ]

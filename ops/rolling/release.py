@@ -271,10 +271,10 @@ def route_is(state):
 def on_edge(state):
     return (
         route_is(state)
-        and probe(18114, "/api/health")
-        and probe(18114, "/api/me", 401)
-        and probe(18114, "/api/ready", 404)
-        and probe(18115, "/status")
+        and probe(18254, "/api/health")
+        and probe(18254, "/api/me", 401)
+        and probe(18254, "/api/ready", 404)
+        and probe(18255, "/status")
     )
 
 
@@ -358,9 +358,9 @@ def bootstrap(base, rev, front):
         "--restart",
         "unless-stopped",
         "-p",
-        "127.0.0.1:18114:18080",
+        "127.0.0.1:18254:18080",
         "-p",
-        "127.0.0.1:18115:18081",
+        "127.0.0.1:18255:18081",
         "-v",
         str(CONF) + ":/routes:ro",
         "-v",
