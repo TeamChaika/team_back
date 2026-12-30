@@ -1,0 +1,18 @@
+[Unit]
+Description=Bring up Chaika shared namespace before API and background consumers
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+ConditionPathExists=/opt/chaika-rolling/commissioned
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/chaika-rolling
+ExecStart=/usr/bin/python3 -B /opt/chaika-rolling/release.py boot
+Restart=on-failure
+RestartSec=8
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

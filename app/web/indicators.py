@@ -187,7 +187,7 @@ def collect_reports(settings, bodies, *, validate_source=None, consume=None):
             connect_timeout=10,
             application_name="chaika-indicators",
         ) as db,
-        (shared_report_lock(db) if shared else reference_lock(db)),
+        shared_report_lock(db) if shared else reference_lock(db),
     ):
         guard_requests(db, bodies)
         if validate_source is not None:
@@ -315,7 +315,9 @@ class IndicatorService:
         store=None,
         repository=None,
         utcnow=None,
+        persistent_refresh_enabled=True,
     ):
+        self.persistent_refresh_enabled = persistent_refresh_enabled
         self.policy_reader = policy_reader or SyncPolicy
         self.settings = settings
         self.fetch, self.clock = fetch, clock
@@ -332,7 +334,7 @@ class IndicatorService:
         self.last_warm = None
 
     def start(self):
-        if self.store is not None and self.thread is None:
+        if self.persistent_refresh_enabled and self.store is not None and self.thread is None:
             self.thread = Thread(target=self._run, name="indicator-refresh", daemon=True)
             self.thread.start()
 
@@ -408,6 +410,8 @@ class IndicatorService:
             self.store.failure(key, token, error_code(error))
 
     def _schedule(self, key):
+        if not self.persistent_refresh_enabled:
+            return
         with self.guard:
             self.pending = {k: f for k, f in self.pending.items() if not f.done()}
             if key not in self.pending and len(self.pending) < 48:

@@ -45,6 +45,10 @@
 
 ## Три процесса, которые нельзя смешивать
 
+Для раздельного выпуска Dashboard см. [проверку и переключение версий](../ops/rolling/README.md).
+Роль `CHAIKA_RUNTIME_ROLE` задаёт [режим процесса](../app/runtime_roles.py).
+В режиме `worker` с `CHAIKA_EXTERNAL_COLLECTOR=1` сборщик обслуживается отдельно.
+
 1. Публичный HTTP-портал: [main.py](../main.py) экспортирует
    [app/portal.py](../app/portal.py); [app/serve.py](../app/serve.py)
    запускает его на `PORT`.

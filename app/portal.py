@@ -25,6 +25,7 @@ from app.core.config import Settings
 from app.documents.config import DocumentSettings
 from app.documents.service import DocumentService
 from app.manual_sync import RunRequest
+from app.runtime_roles import collector_ready, database_ready, runtime_role, stage_app
 from app.schemas.sales_drilldown import DiscountDetailsQuery
 from app.services.order_topology import read_topology
 from app.services.sales_drilldown import discount_details
@@ -90,7 +91,12 @@ def create_portal(
     document_service=None,
     document_settings=None,
 ):
+    role = runtime_role()
+    if role == "stage":
+        return stage_app()
     settings = settings or Settings()
+    if role == "api" and not (settings.sync_enabled and settings.iiko_shared_read_sessions):
+        raise ValueError("API role requires sync and shared read sessions.")
     web = web_settings or WebSettings()
     repo = repository or Repository(settings)
     shift_now = shift_now_service or ShiftNow(
@@ -114,6 +120,7 @@ def create_portal(
         policy_reader=getattr(repo, "sync_policy", None),
         store=PostgresIndicatorCache(settings) if repository is None else None,
         repository=repo,
+        persistent_refresh_enabled=role != "api",
     )
     document_config = document_settings or DocumentSettings()
 
@@ -168,13 +175,17 @@ def create_portal(
         try:
             if repository is None:
                 await run_in_threadpool(repo.open)
-            if hasattr(indicators, "start") and not (
-                settings.sync_enabled and settings.iiko_shared_read_sessions
+            if (
+                role != "api"
+                and hasattr(indicators, "start")
+                and not (settings.sync_enabled and settings.iiko_shared_read_sessions)
             ):
                 indicators.start()
-            background = asyncio.create_task(start_background())
+            if role != "api":
+                background = asyncio.create_task(start_background())
             if (
-                document_service is None
+                role != "api"
+                and document_service is None
                 and document_config.native_enabled
                 and web.documents_enabled
             ):
@@ -184,7 +195,8 @@ def create_portal(
                     schedule_auto_receipts(app.state.documents, stop_receipts)
                 )
             if (
-                web.documents_enabled
+                role != "api"
+                and web.documents_enabled
                 and document_config.native_enabled
                 and document_config.worker_enabled
             ):
@@ -400,6 +412,23 @@ def create_portal(
     async def health():
         # Liveness only; this does not certify Supabase, data freshness or permissions.
         return {"status": "ok"}
+
+    if role == "api":
+
+        @app.get("/api/ready", include_in_schema=False)
+        async def ready(db_only: bool = False):
+            try:
+                async with asyncio.timeout(5):
+                    ok = await run_in_threadpool(database_ready, repo)
+                    if ok and not db_only:
+                        ok = await collector_ready(settings)
+            except TimeoutError:
+                ok = False
+            return JSONResponse(
+                {"status": "ok" if ok else "unavailable"},
+                status_code=200 if ok else 503,
+                headers={"Cache-Control": "no-store"},
+            )
 
     @app.post("/api/auth/login")
     async def login(payload: Login, request: Request, response: Response):

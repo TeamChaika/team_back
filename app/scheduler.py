@@ -22,6 +22,47 @@ LEADER_LOCK = 7623011091051
 API = "http://127.0.0.1:8010"
 
 
+class ExternalCollector:
+    """Popen-compatible observation only; Docker owns the external process."""
+
+    def poll(self):
+        try:
+            with httpx.stream(
+                "GET",
+                API + "/api/v1/health",
+                timeout=1,
+                trust_env=False,
+                follow_redirects=False,
+            ) as response:
+                return None if response.status_code == 200 else 1
+        except httpx.HTTPError:
+            return 1
+
+
+def start_collector():
+    if (
+        os.environ.get("CHAIKA_RUNTIME_ROLE") == "worker"
+        and os.environ.get("CHAIKA_EXTERNAL_COLLECTOR") == "1"
+    ):
+        return ExternalCollector()
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8010",
+            "--workers",
+            "1",
+            "--no-access-log",
+        ],
+        cwd=BACKEND_DIR,
+    )
+
+
 @dataclass(frozen=True)
 class Job:
     key: str
@@ -356,31 +397,22 @@ def main():
     stop = Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-    collector = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "app.main:app",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "8010",
-            "--workers",
-            "1",
-            "--no-access-log",
-        ],
-        cwd=BACKEND_DIR,
-    )
+    collector = start_collector()
+    external = isinstance(collector, ExternalCollector)
     from app.purchase_digest_delivery import start_worker as start_purchase_digest
 
     purchase_digest = start_purchase_digest(settings, stop)
     try:
         for _ in range(30):
-            if stop.is_set() or collector.poll() is not None:
+            if stop.is_set() or (not external and collector.poll() is not None):
                 return
             try:
-                if httpx.get(API + "/api/v1/health", timeout=2).status_code == 200:
+                healthy = (
+                    collector.poll() is None
+                    if external
+                    else httpx.get(API + "/api/v1/health", timeout=2).status_code == 200
+                )
+                if healthy:
                     break
             except httpx.HTTPError:
                 pass
@@ -424,12 +456,13 @@ def main():
         stop.set()
         purchase_digest.join(timeout=25)
         close_primary(support)
-        collector.terminate()
-        try:
-            collector.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            collector.kill()
-            collector.wait()
+        if not external:
+            collector.terminate()
+            try:
+                collector.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                collector.kill()
+                collector.wait()
 
 
 def supervise():
