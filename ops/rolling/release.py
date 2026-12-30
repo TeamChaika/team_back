@@ -171,9 +171,8 @@ def gateway(state, static):
     port = PORT[state["slot"]]
     sha = state["front"]
     check(REVS.fullmatch(sha), "invalid frontend revision")
-    static = static.replace(
-        "root /usr/share/nginx/html;", "listen 18081;\n    root /www/" + sha + ";"
-    )
+    root = "/www/current-" + state["slot"]
+    static = static.replace("root /usr/share/nginx/html;", "listen 18081;\n    root " + root + ";")
     # Never retry automatically, including payments, writes and application POSTs.
     return (
         """worker_processes 2;
@@ -183,7 +182,10 @@ events { worker_connections 2048; }
 http {
     include /etc/nginx/mime.types;
     default_type application/octet-stream;
-    access_log off;
+    map $status $log_failure { default 0; ~^5 1; }
+    log_format edge_failure 'chaika_edge ts=$time_iso8601 port=$server_port status=$status '
+                            'upstream=$upstream_status seconds=$request_time id=$request_id';
+    access_log /dev/stderr edge_failure if=$log_failure;
     sendfile on;
     server_tokens off;
     keepalive_timeout 20s;
@@ -209,11 +211,13 @@ http {
     }
     server {
         listen 127.0.0.1:18083;
+        access_log off;
+        root """
+        + root
+        + """;
         return 200 '"""
         + state["slot"]
-        + ":"
-        + sha
-        + """';
+        + """:$realpath_root';
     }
 """
         + static
@@ -272,7 +276,9 @@ def healthy(slot):
 
 
 def route_is(state):
-    return local_get("18083", "/") == state["slot"] + ":" + state["front"]
+    # Also accept the old marker during a controller-only migration.
+    prefix = state["slot"] + ":"
+    return local_get("18083", "/") in (prefix + state["front"], prefix + "/www/" + state["front"])
 
 
 def on_edge(state):
@@ -285,10 +291,43 @@ def on_edge(state):
     )
 
 
+def point_frontend(state):
+    # The entire www directory is mounted read-only in the gateway. A relative
+    # symlink works in both namespaces. Keep the retiring slot's root intact.
+    slot, sha = state["slot"], state["front"]
+    check(slot in PORT and REVS.fullmatch(sha), "invalid frontend target")
+    target = WWW / sha
+    index = target / "index.html"
+    check(not target.is_symlink() and index.is_file() and not index.is_symlink(), "invalid build")
+    link = WWW / ("current-" + slot)
+    if link.is_symlink() and os.readlink(link) == sha:
+        return
+    check(link.is_symlink() or not link.exists(), "unexpected web root")
+    pending = link.with_suffix(".pending")
+    if pending.is_symlink():
+        pending.unlink()
+    pending.symlink_to(sha, target_is_directory=True)
+    pending.replace(link)
+
+
 def switch(state):
-    atomic(CONF / "check.conf", config(state))
+    desired = config(state)
+    current = CONF / "current.conf"
+    slot = state["slot"]
+    # A previous signal may not have reached the workers. Confirm both the file
+    # and the live, link-aware route before taking the reload-free path.
+    if (
+        current.is_file()
+        and current.read_text(encoding="utf-8") == desired
+        and re.fullmatch(slot + r":/www/[0-9a-f]{40}", local_get("18083", "/"))
+    ):
+        # A reload closes idle keep-alive sockets, including the proxy's pool.
+        point_frontend(state)
+        return
+    atomic(CONF / "check.conf", desired)
     docker("exec", EDGE, "nginx", "-t", "-c", "/routes/check.conf")
-    (CONF / "check.conf").replace(CONF / "current.conf")
+    point_frontend(state)
+    (CONF / "check.conf").replace(current)
     docker("exec", EDGE, "nginx", "-c", "/routes/current.conf", "-s", "reload")
 
 
@@ -296,7 +335,10 @@ def promote(old, new):
     check(stable(lambda: healthy(new["slot"])), "readiness failed; active slot unchanged")
     try:
         switch(new)
-        check(stable(lambda: on_edge(new), attempts=10, count=2), "edge verification")
+        check(
+            stable(lambda: on_edge(new) and healthy(new["slot"]), attempts=10, count=2),
+            "edge verification",
+        )
     except Exception as exc:
         switch(old)
         check(stable(lambda: on_edge(old), attempts=10, count=2), "rollback verification failed")
@@ -353,6 +395,7 @@ def bootstrap(base, rev, front):
     WWW.mkdir(exist_ok=True)
     frontend(source(FRONT), front)
     state = {"slot": "blue", "back": rev, "front": front, "source": "bootstrap"}
+    point_frontend(state)
     atomic(CONF / "current.conf", config(state))
     nginx = docker("image", "inspect", "-f", "{{.Id}}", "nginx:alpine")
     docker(
@@ -422,6 +465,16 @@ def drain_ok(slot):
     )
 
 
+def safe_to_stop(slot, state):
+    return (
+        slot != state["slot"]
+        and route_is(state)
+        and stable(lambda: drain_ok(slot), attempts=3, count=3, pause=0.15)
+        and healthy(state["slot"])
+        and route_is(state)
+    )
+
+
 def retire_idle(state):
     # Keep the container for rollback, release its database sessions only after
     # every old nginx worker has finished. The next timer run retries slow drains.
@@ -430,7 +483,7 @@ def retire_idle(state):
     if not row or not row["State"]["Running"]:
         return
     check(row["Config"]["Labels"].get("chaika.slot") == slot, "unmanaged container")
-    if route_is(state) and drain_ok(slot):
+    if safe_to_stop(slot, state):
         docker("stop", "-t", "-1", row["Id"], timeout=145)
         print("Drained", slot)
 
@@ -443,7 +496,8 @@ def replace_idle(slot, state, row, sha):
     if idle:
         check(idle["Config"]["Labels"].get("chaika.slot") == slot, "unmanaged container")
         if idle["State"]["Running"]:
-            docker("stop", "-t", "125", idle["Id"], timeout=140)
+            check(safe_to_stop(slot, state), "active not ready or old requests still draining")
+            docker("stop", "-t", "-1", idle["Id"], timeout=145)
         docker("rm", idle["Id"])
     launch(slot, row, row["Image"], sha)
 
