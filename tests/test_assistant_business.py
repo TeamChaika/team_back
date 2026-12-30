@@ -530,7 +530,7 @@ def test_management_policy_for_every_mode_and_moscow_period():
     from app.web.assistant_answers import response_rules, rolling_week
 
     today = datetime(2026, 12, 30, 1, 1, tzinfo=ZONE).date()
-    assert tuple(map(str, rolling_week(today))) == ("2026-12-24", "2026-12-30")
+    assert tuple(map(str, rolling_week(today))) == ("2026-12-23", "2026-12-29")
     for context in (
         assistant.Context(mode="analytics", kind="warehouse"),
         assistant.Context(kind="warehouse"),
@@ -538,7 +538,8 @@ def test_management_policy_for_every_mode_and_moscow_period():
     ):
         instructions = response_rules(context, today)
         assert "Сначала" in instructions and "рекомендац" in instructions
-        assert "2026-12-24" in instructions and "2026-12-30" in instructions
+        assert "2026-12-23" in instructions and "2026-12-29" in instructions
+        assert "включая сегодня" in instructions and "2026-12-30" in instructions
         assert "по явному запросу" in instructions
 
 

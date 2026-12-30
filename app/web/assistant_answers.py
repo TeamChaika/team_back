@@ -1,11 +1,13 @@
 """Shared executive reporting policy and exact, server-formatted writeoff figures."""
 
-from datetime import date, timedelta
+from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
+
+from app.web.assistant_periods import rolling_window
 
 
 def rolling_week(today):
-    return today - timedelta(days=6), today
+    return rolling_window(today)
 
 
 def response_rules(context, today):
@@ -20,11 +22,20 @@ def response_rules(context, today):
 Укажи рубли, единицы, базу сравнения и направление изменения. Не приписывай причины сотрудникам
 или поставщикам без доказательств. При неполных данных явно назови ограничения рядом с цифрой.
 Не выдавай отсутствие данных за ноль, оценку за подтверждённый убыток или действие за выполненное.
-Последние 7 дней с учётом сегодня по Москве — {first} — {last}. Текущий день ещё идёт.
+Последние 7 дней по Москве — {first} — {last}. «За неделю» и «последние N дней» означают
+завершённые дни до вчера включительно во всех отчётах. Только по явной просьбе «включая сегодня»
+включи {today} и отметь предварительный результат и время среза. Явно заданные даты сохраняй.
+В ответе используй даты функции. При неполноте назови пропуски и отдельно покажи проверенное
+сравнение alternative с его датами. Если есть лишь suggested_period, это предложение без
+подтверждённых итогов. Не подменяй период. Смена и снимки отражают своё фактическое время.
 """
     if context.mode == "analytics":
         common += """
-Период для сравнения — предшествующий равной длины. Для вопроса о списаниях в целом
+Период для сравнения — предшествующий равной длины. Для выручки вызывай sales_overview
+один раз за основной период. Оба периода и вклад каждого заведения в рублях уже рассчитаны.
+При запросе динамики выручки покажи все заведения с продажами и их вклад, без ограничения
+тремя лидерами. Не считай отсутствующие строки нулями. При stale предупреди об устаревании.
+Для вопроса о списаниях в целом
 сначала вызови writeoffs_summary в режиме summary. Для статусов заявок Dashboard используй
 document_control. Учитывай только проведённые в iiko акты. Новые и удалённые показывай отдельно.
 Доля в выручке доступна только в поле revenue_share. Не подбирай другой знаменатель.
@@ -121,6 +132,19 @@ def writeoff_reply(r, advice):
                 lines.append("После проведения новых актов сравнение может измениться.")
     elif r["posted"]:
         lines.append("Нет полных сумм для сравнения с предыдущим периодом.")
+    alt = r.get("alternative")
+    if alt:
+        amount = _number(alt["change"]["absolute"], True)
+        lines.append(
+            f"Для сравнения за {_period(alt)} списано {_number(alt['cost'])} ₽, "
+            f"за {_period(alt['previous'])} — {_number(alt['previous']['cost'])} ₽. "
+            f"Изменение {amount} ₽ по проведённым актам."
+        )
+    elif r.get("suggested_period"):
+        lines.append(
+            f"Для сравнения можно проверить {_period(r['suggested_period'])}. "
+            "Полная стоимость за этот период пока не подтверждена."
+        )
     if r["revenue_share"] is not None:
         lines.append("Доля выручки — " + _number(r["revenue_share"]) + "%.")
     elif r["posted"]:

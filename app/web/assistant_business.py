@@ -6,6 +6,7 @@ from datetime import timedelta
 from decimal import Decimal
 from urllib.parse import urlencode
 
+from app.web.assistant_periods import today_snapshot
 from app.web.finance_ledger import FinanceLedger
 from app.web.finance_routes import _finance_scope, _report
 from app.web.indicators import IndicatorQuery
@@ -104,10 +105,13 @@ def operating_result(data, args):
     }
 
 
-def _team(data, args):
-    key = args.start, args.end
+def _team(data, args, scope):
+    key = args.start, args.end, tuple(scope.ids)
     if key not in data.teams:
-        report = data.repo.sales(data.report_scope(), "waiters", args.start, args.end)
+        bundle, live = today_snapshot(data, scope, args)
+        extra = {"live_bundle": bundle} if bundle is not None else {}
+        report = data.repo.sales(scope, "waiters", args.start, args.end, **extra)
+        report = {**report, "live": live}
         groups = defaultdict(list)
         for row in report["rows"]:
             waiter = row["dimensions"].get("OrderWaiter.Name")
@@ -142,8 +146,8 @@ def _team(data, args):
     return report, rows
 
 
-def team_sales(data, args):
-    report, rows = _team(data, args)
+def team_sales(data, args, scope):
+    report, rows = _team(data, args, scope)
     link(data, "Продажи по официантам", "/sales?kind=waiters", args)
     rows = [r for r in rows if args.waiter.casefold() in (r["waiter"] or "").casefold()]
     rows.sort(
@@ -156,7 +160,16 @@ def team_sales(data, args):
         "start": args.start,
         "end": args.end,
         "complete": report["complete"],
-        "provisional": bool(report.get("partial_days") or report.get("reconciliation_issues")),
+        "provisional": bool(
+            report["live"] or report.get("partial_days") or report.get("reconciliation_issues")
+        ),
+        "live": report["live"],
+        "stale": bool(report["live"] and report["live"]["stale"]),
+        "coverage_gaps": [
+            str(r["date"])
+            for r in report.get("partial_days", [])
+            if str(r["date"]) != str(data.today)
+        ],
         "missing_dates": report.get("missing_dates", []),
         "total_matches": len(rows),
         "employees": [{k: v for k, v in row.items() if k != "_venue_id"} for row in rows[:20]],
@@ -164,15 +177,22 @@ def team_sales(data, args):
     }
 
 
-def waiter_metrics(data, args):
+def waiter_metrics(data, args, scope):
     # A name alone is ambiguous when it occurs in multiple restaurants.
-    report, rows = _team(data, args)
+    report, rows = _team(data, args, scope)
     matches = [r for r in rows if (r["waiter"] or "").casefold() == args.waiter.casefold()]
-    if len(matches) != 1 or not report["complete"]:
+    if not report["complete"]:
+        return {
+            "complete": False,
+            "start": args.start,
+            "end": args.end,
+            "missing_dates": report.get("missing_dates", []),
+        }
+    if len(matches) != 1:
         return {"error": "Нет полного отчёта или однозначного совпадения. Уточните официанта."}
     waiter = matches[0]
     query = IndicatorQuery(start=args.start, end=args.end, filters={"waiter": [waiter["waiter"]]})
-    venue = next((v for v in data.report_scope().ids if str(v) == str(waiter["_venue_id"])), None)
+    venue = next((v for v in scope.ids if str(v) == str(waiter["_venue_id"])), None)
     if venue is None:
         return {"error": "Заведение недоступно."}
     scoped = data.repo.scope(data.scope.user["id"], venue)
@@ -187,6 +207,7 @@ def waiter_metrics(data, args):
         "start": args.start,
         "end": args.end,
         "as_of": response.get("observed_at"),
+        "complete": not response["current"].get("partial"),
         "partial": response["current"].get("partial"),
         "stale": response.get("stale", False),
         **{

@@ -20,6 +20,13 @@ from app.web.assistant_answers import NEXT_ACTION, response_rules, writeoff_repl
 from app.web.assistant_briefing import briefing_allowed, daily_briefing
 from app.web.assistant_business import operating_result, shift_summary, team_sales, waiter_metrics
 from app.web.assistant_documents import document_control, movements, writeoff_totals
+from app.web.assistant_periods import (
+    normalize_period,
+    requested_window,
+    sales_scope,
+    with_alternative,
+)
+from app.web.assistant_sales import REVENUE_ACTION, revenue_question, revenue_reply, sales_summary
 from app.web.assistant_store import access_hash
 from app.web.assistant_warehouse import warehouse_history, warehouse_prices
 from app.web.coverage import ZONE
@@ -114,6 +121,7 @@ class PeriodArgs(BaseModel):
     start: date
     end: date
     compare: Literal["previous", "yoy"] = "previous"
+    view: Literal["revenue", "analysis"] = "analysis"
 
 
 class MenuEngineeringArgs(BaseModel):
@@ -224,7 +232,9 @@ ANALYTICS_TOOLS = [
     tool(
         "sales_overview",
         "Read revenue, cost, gross profit, checks, guests, average check, markup and "
-        "per-restaurant breakdown for a date range (up to 31 days), with previous or YoY delta.",
+        "per-restaurant breakdown for a date range (up to 31 days), with previous or YoY delta. "
+        "One call includes both periods. Use revenue for overall revenue and its change across "
+        "all venues, analysis for a specific venue, other measures or multi-part questions.",
         PeriodArgs,
     ),
     tool(
@@ -397,9 +407,22 @@ def compact_price(row):
 
 class DataTools:
     def __init__(
-        self, repo, scope, context, *, shifts=None, live_sales=None, indicators=None, documents=None
+        self,
+        repo,
+        scope,
+        context,
+        *,
+        shifts=None,
+        live_sales=None,
+        indicators=None,
+        documents=None,
+        question="",
+        today=None,
     ):
         self.repo, self.scope, self.context = repo, scope, context
+        self.today = today or datetime.now(ZONE).date()
+        self.window = requested_window(question, self.today)
+        self.general_revenue = revenue_question(question)
         self.shifts, self.live_sales = shifts, live_sales
         self.indicators, self.documents = indicators, documents
         self.lots, self.teams = {}, {}
@@ -501,6 +524,7 @@ class DataTools:
             raise HTTPException(
                 422, "Помощник передал некорректные параметры. Уточните вопрос."
             ) from exc
+        args = normalize_period(args, self.window, self.today)
         fresh = await self.fresh_scope()
         allowed = set(sections_for(fresh.user))
         cache_key = name, args.model_dump_json()
@@ -526,6 +550,8 @@ class DataTools:
             if not ({"overview", "sales"} & allowed):
                 return {"error": "Нет доступа к продажам и обзору."}
             result = await self.sales_overview(args)
+            if "error" not in result:
+                result["view"] = "revenue" if self.general_revenue else args.view
         elif name == "menu_engineering":
             if "sales" not in allowed or fresh.warehouse_restricted:
                 return {"error": "Нет доступа к анализу меню."}
@@ -544,7 +570,7 @@ class DataTools:
     async def business(self, name, args):
         if isinstance(args, WriteoffsArgs) and not (
             2001 <= args.start.year
-            and args.start <= args.end <= datetime.now(ZONE).date()
+            and args.start <= args.end <= self.today
             and (args.end - args.start).days < 31
         ):
             return {"error": "Выберите до 31 дня без будущих дат."}
@@ -576,7 +602,16 @@ class DataTools:
             "movements": movements,
             "document_control": document_control,
         }[name]
-        result = await run_in_threadpool(reader, self, args)
+
+        def load():
+            if name in {"team_sales", "waiter_metrics"}:
+                scope = sales_scope(self, args)
+                return with_alternative(args, lambda p: reader(self, p, scope), self.today)
+            if name == "operating_result":
+                return with_alternative(args, lambda p: reader(self, p), self.today)
+            return reader(self, args)
+
+        result = await run_in_threadpool(load)
         if name == "waiter_metrics":
             # A cold Indicators cache starts a single background job. Reuse it.
             for _ in range(2):
@@ -584,55 +619,36 @@ class DataTools:
                     break
                 await asyncio.sleep(2)
                 await self.fresh_scope()
-                result = await run_in_threadpool(reader, self, args)
+                result = await run_in_threadpool(load)
         return serial(result)
 
     async def sales_overview(self, args: PeriodArgs):
-        if args.start > args.end or (args.end - args.start).days > 30:
-            return {"error": "Выберите период от 1 до 31 дня."}
-        if (args.compare == "yoy" and args.start.year <= 2000) or (
-            args.compare == "previous"
-            and args.start.toordinal() <= (args.end - args.start).days + 1
+        if not (
+            2001 <= args.start.year
+            and args.start <= args.end <= self.today
+            and (args.end - args.start).days < 31
         ):
-            return {"error": "Для выбранной даты невозможно определить период сравнения."}
-        extra = {"compare": args.compare} if args.compare != "previous" else {}
-        report = await run_in_threadpool(
-            self.repo.overview, self.scope, args.start, args.end, "day", **extra
-        )
-        self.source({"kind": "link", "label": "Обзор продаж", "href": "/"})
-        return {
-            "start": str(args.start),
-            "end": str(args.end),
-            "compare": args.compare,
-            "current": report.get("current", {}).get("totals"),
-            "complete": report.get("current", {}).get("complete"),
-            "previous": report.get("previous", {}).get("totals"),
-            "changes": report.get("changes"),
-            "restaurants": [
-                {
-                    "department": r.get("department"),
-                    "revenue": (r.get("totals") or {}).get("revenue"),
-                    "cost_share": (r.get("totals") or {}).get("cost_share"),
-                    "markup": (r.get("totals") or {}).get("markup"),
-                    "revenue_change_pct": ((r.get("changes") or {}).get("revenue") or {}).get(
-                        "percent"
-                    ),
-                }
-                for r in report.get("restaurants", [])[:15]
-            ],
-            "top_dishes": [
-                {key: r.get(key) for key in ("dish_name", "quantity", "revenue", "change")}
-                for r in report.get("top_dishes", [])[:5]
-            ],
-        }
+            return {"error": "Выберите до 31 дня без будущих дат."}
+        return await run_in_threadpool(sales_summary, self, args)
 
     async def menu_engineering(self, args: MenuEngineeringArgs):
-        if args.start > args.end or (args.end - args.start).days > 30:
-            return {"error": "Выберите период от 1 до 31 дня."}
-        report = await run_in_threadpool(
-            self.repo.menu_engineering, self.scope, args.start, args.end
+        if not (
+            2001 <= args.start.year
+            and args.start <= args.end <= self.today
+            and (args.end - args.start).days < 31
+        ):
+            return {"error": "Выберите до 31 дня без будущих дат."}
+        return await run_in_threadpool(with_alternative, args, self._menu_report, self.today)
+
+    def _menu_report(self, args):
+        report = self.repo.menu_engineering(self.report_scope(), args.start, args.end)
+        self.source(
+            {
+                "kind": "link",
+                "label": "Анализ меню ABC/XYZ",
+                "href": f"/menu-engineering?start={args.start}&end={args.end}",
+            }
         )
-        self.source({"kind": "link", "label": "Анализ меню ABC/XYZ", "href": "/menu-engineering"})
         rows = report.get("rows", [])
         if args.quadrant != "all":
             rows = [r for r in rows if r.get("quadrant") == args.quadrant]
@@ -640,6 +656,7 @@ class DataTools:
             "start": str(args.start),
             "end": str(args.end),
             "complete": report.get("complete"),
+            "missing_dates": report.get("missing_dates", []),
             "summary": report.get("summary"),
             "dishes": [
                 {
@@ -660,19 +677,34 @@ class DataTools:
     async def writeoffs_summary(self, args: WriteoffRequest):
         if not (
             2001 <= args.start.year
-            and args.start <= args.end <= datetime.now(ZONE).date()
+            and args.start <= args.end <= self.today
             and (args.end - args.start).days < 31
         ):
             return {"error": "Выберите до 31 дня без будущих дат."}
-        report = await run_in_threadpool(
-            writeoff_totals,
-            self.repo,
-            self.scope,
-            args.start,
-            args.end,
-            venue=args.venue,
-            details=args.view == "documents",
-        )
+
+        def read(p):
+            return writeoff_totals(
+                self.repo,
+                self.scope,
+                p.start,
+                p.end,
+                venue=p.venue,
+                details=p.view == "documents" and p == args,
+            )
+
+        report = await run_in_threadpool(with_alternative, args, read, self.today)
+        if "alternative" in report:
+            alt = report["alternative"]
+            report["alternative"] = {
+                k: alt[k] for k in ("start", "end", "cost", "previous", "change")
+            }
+            self.source(
+                {
+                    "kind": "link",
+                    "label": "Сопоставимый период списаний",
+                    "href": f"/writeoffs?view=analytics&start={alt['start']}&end={alt['end']}",
+                }
+            )
         self.source(
             {
                 "kind": "link",
@@ -1018,7 +1050,9 @@ async def answer_question(repo, store, scope, payload, settings, *, transport=No
                     + today.isoformat(),
                 }
             )
-            data_tools = DataTools(repo, scope, payload.context, **services)
+            data_tools = DataTools(
+                repo, scope, payload.context, today=today, question=payload.question, **services
+            )
             usage = {
                 "input_tokens": 0,
                 "output_tokens": 0,
@@ -1044,7 +1078,11 @@ async def answer_question(repo, store, scope, payload, settings, *, transport=No
                     )
                 instructions += WAREHOUSE_RULES
             instructions += response_rules(payload.context, today)
+            if data_tools.window:
+                first, last = data_tools.window
+                instructions += f"\nЗапрошенный период по Москве с {first} по {last} включительно."
             executive_report = None
+            action_prompt, format_reply = NEXT_ACTION, writeoff_reply
             for step in range(5):
                 calls, answer, counts = await client.complete(
                     inputs,
@@ -1053,7 +1091,7 @@ async def answer_question(repo, store, scope, payload, settings, *, transport=No
                     allow_product_tools=bool(data_tools.seen),
                     tools=data_tools.available_tools(bool(data_tools.seen)),
                     instructions=instructions
-                    + (NEXT_ACTION if executive_report is not None else ""),
+                    + (action_prompt if executive_report is not None else ""),
                 )
                 usage["calls"] += 1
                 usage["input_tokens"] += counts[0]
@@ -1078,13 +1116,21 @@ async def answer_question(repo, store, scope, payload, settings, *, transport=No
                         and len(calls) == 1
                     ):
                         executive_report = result
+                    if (
+                        name == "sales_overview"
+                        and result.get("view") == "revenue"
+                        and calls_used == 0
+                        and len(calls) == 1
+                    ):
+                        executive_report = result
+                        action_prompt, format_reply = REVENUE_ACTION, revenue_reply
                     client.tool_result(inputs, call_id, result)
                     calls_used += 1
             else:
                 raise HTTPException(502, "Помощник не завершил ответ.")
             await data_tools.fresh_scope()
             result = {
-                "answer": writeoff_reply(executive_report, answer) if executive_report else answer,
+                "answer": format_reply(executive_report, answer) if executive_report else answer,
                 "sources": data_tools.sources,
                 "usage": usage,
                 "model": settings.model_name,
