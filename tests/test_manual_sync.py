@@ -241,15 +241,13 @@ def test_public_endpoint_requires_admin_section_and_csrf():
         assert repo.calls == ["balances"]
 
 
-def test_status_exposes_every_job_with_manual_result(ready):
+@pytest.fixture
+def read_status(ready):
     from contextlib import contextmanager
 
     from psycopg.rows import dict_row
 
     from app.web.repository import Repository, Scope
-
-    doc = request(ready)
-    ready.execute("UPDATE chaika.manual_sync_requests SET state='failed',error_code='interrupted'")
 
     class Repo:
         settings = Settings(_env_file=None, sync_enabled=True)
@@ -264,8 +262,19 @@ def test_status_exposes_every_job_with_manual_result(ready):
                 ready.row_factory = previous
 
     scope = Scope({"id": UUID(int=1), "role": "owner", "is_portal_admin": True}, (), None, (), ())
-    status = Repository.status(Repo(), scope)
-    compact = Repository.status(Repo(), scope, schedule_only=True)
+
+    def read(*, compact=False):
+        return Repository.status(Repo(), scope, schedule_only=compact)
+
+    return read
+
+
+def test_status_exposes_every_job_with_manual_result(ready, read_status):
+    doc = request(ready)
+    ready.execute("UPDATE chaika.manual_sync_requests SET state='failed',error_code='interrupted'")
+
+    status = read_status()
+    compact = read_status(compact=True)
     assert set(compact) == {"scheduled"}
     assert [task["job"] for task in compact["scheduled"]] == [
         task["job"] for task in status["scheduled"]
@@ -280,6 +289,60 @@ def test_status_exposes_every_job_with_manual_result(ready):
     assert balances["manual"]["state"] == "failed"
     assert balances["manual"]["error_code"] == "interrupted"
     assert balances["manual"]["blocked_reason"] == "cooldown"
+    assert balances["manual"]["failure_resolved"] is False
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_manual_failure_resolved_only_by_later_success_of_same_job(ready, read_status, compact):
+    doc = request(ready)
+    ready.execute(
+        "UPDATE chaika.manual_sync_requests SET state='failed',finished_at=now(),"
+        "error_code='interrupted' WHERE job='balances'"
+    )
+
+    def balance():
+        tasks = read_status(compact=compact)["scheduled"]
+        return next(task for task in tasks if task["job"] == "balances")
+
+    # now() is fixed for this transaction. Neither earlier nor simultaneous runs qualify.
+    ready.execute(
+        "INSERT INTO chaika.scheduled_sync_runs(job,slot,status,finished_at) VALUES "
+        "('events',now(),'succeeded',now()+interval '1 minute'),"
+        "('balances',now()-interval '2 hours','succeeded',now()-interval '1 hour'),"
+        "('balances',now()-interval '1 hour','succeeded',now()),"
+        "('balances',now()-interval '1 minute','failed',now()+interval '1 minute')"
+    )
+    assert balance()["manual"]["failure_resolved"] is False
+
+    # A retry on a slot that predates the manual failure can still finish after it.
+    ready.execute(
+        "UPDATE chaika.scheduled_sync_runs SET status='succeeded',"
+        "finished_at=now()+interval '2 minutes' WHERE job='balances' AND status='failed'"
+    )
+    task = balance()
+    assert task["manual"]["failure_resolved"] is True
+    assert task["manual"]["request_id"] == str(doc["request_id"])
+    assert task["manual"]["state"] == "failed"
+    assert task["manual"]["error_code"] == "interrupted"
+    assert task["manual"]["blocked_reason"] == "cooldown"
+
+    ready.execute(
+        "INSERT INTO chaika.scheduled_sync_runs(job,slot,status) "
+        "VALUES ('balances',now()+interval '1 hour','running')"
+    )
+    assert balance()["manual"]["failure_resolved"] is True
+    ready.execute(
+        "UPDATE chaika.scheduled_sync_runs SET status='failed',error_code='new_error',"
+        "finished_at=now()+interval '2 hours' WHERE job='balances' AND status='running'"
+    )
+    task = balance()
+    assert task["manual"]["failure_resolved"] is True
+    assert task["error_code"] == "new_error"
+    ready.execute(
+        "UPDATE chaika.manual_sync_requests SET finished_at=now()+interval '3 hours' "
+        "WHERE job='balances'"
+    )
+    assert balance()["manual"]["failure_resolved"] is False
 
 
 def test_schedule_only_skips_history_queries_for_restricted_or_disabled_schedule():

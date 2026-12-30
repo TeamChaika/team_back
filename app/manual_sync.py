@@ -39,8 +39,13 @@ def latest(db):
         return {
             row["job"]: row
             for row in cursor.execute(
+                # A newer running or failed slot must not bring a resolved error back.
+                "SELECT m.*, m.state='failed' AND EXISTS ("
+                "SELECT 1 FROM chaika.scheduled_sync_runs s WHERE s.job=m.job "
+                "AND s.status='succeeded' AND s.finished_at>m.finished_at"
+                ") AS failure_resolved FROM ("
                 "SELECT DISTINCT ON(job) * FROM chaika.manual_sync_requests "
-                "ORDER BY job,requested_at DESC"
+                "ORDER BY job,requested_at DESC) m"
             ).fetchall()
         }
 
@@ -67,6 +72,7 @@ def manual_state(row, now, *, ready, authorized, automatic_running=False):
         "blocked_reason": blocked,
         "next_manual_run_at": next_run,
         "remaining_seconds": remaining,
+        "failure_resolved": bool(row and row.get("failure_resolved")),
         **{
             key: row[key] if row else None
             for key in (
