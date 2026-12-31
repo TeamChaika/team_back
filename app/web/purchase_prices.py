@@ -1,18 +1,22 @@
 """Compare product receipts across the accessible network, preserving invoice evidence."""
 
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, localcontext
+from heapq import nlargest
+from operator import itemgetter
 from uuid import UUID
 
 from app.web.coverage import ZONE
 from app.web.purchase_prices_prepared import prepared_receipts_query
+from app.web.purchase_receipts import receipt_lines_query
 
 # Confirmed Chain group "ХОЗНУЖДЫ". Match its identity, including renamed/deleted
 # descendants, rather than guessing a product's purpose from its name.
 HOUSEHOLD_GROUP_ID = UUID("caf4e221-3d55-400e-b932-961ba139542d")
 HISTORY_SIZE = 6
 RECENT_DAYS = 60
+TOP_INCREASES = 5
 
 
 def household_product_ids(db):
@@ -130,6 +134,13 @@ def empty_baseline():
     )
 
 
+def recent_start(today: date, period: str | None) -> date:
+    if period == "month":
+        last_month_end = today.replace(day=1) - timedelta(days=1)
+        return last_month_end.replace(day=min(today.day, last_month_end.day))
+    return today - timedelta(days=RECENT_DAYS - 1)
+
+
 def read_purchase_prices(
     db,
     scope,
@@ -139,7 +150,11 @@ def read_purchase_prices(
     selection=None,
     *,
     recent_only=True,
+    recent_period=None,
     as_of: date | None = None,
+    top_increases=False,
+    require_prepared=False,
+    document_id=None,
 ):
     """Latest price per product/unit/link across all accessible warehouses.
 
@@ -147,24 +162,67 @@ def read_purchase_prices(
     latest receipt timestamps are loaded when opening a single product's history.
     Recency limits the list's latest receipts, never the comparison history.
     """
-    today = as_of or datetime.now(ZONE).date()
-    recent_since = today - timedelta(days=RECENT_DAYS - 1)
+    if kind == "warehouse":
+        from app.web.warehouse_purchases import warehouse_report
+
+        return warehouse_report(
+            db, scope, spec, exclude_household, selection,
+            recent_only=recent_only, recent_period=recent_period,
+            as_of=as_of, top_increases=top_increases, document_id=document_id,
+        )
+    join_sql, fields_sql, linked_sql = JOIN, FIELDS, LINKED
+    stamp_sql, store_sql = STAMP, "coalesce(i.store_id,t.default_store_id)"
     clauses = [ELIGIBLE, "(" + spec["guard"] + ")"]
     params = list(spec["params"])
-    if kind != "all":
-        clauses.append(LINKED + "=%s")
-        params.append(kind == "linked")
+    receipt_prepared = None
     excluded_products = household_product_ids(db) if exclude_household else None
-    if exclude_household:
+    if kind == "receipts":
+        linked_sql = "false"
+        if require_prepared:
+            from app.web.purchase_receipts_prepared import prepared_queries
+
+            receipt_prepared = prepared_queries(
+                db, scope, spec, excluded_products, detail=selection is not None
+            )
+            if receipt_prepared is None:
+                raise ValueError("receipt_preparation_pending")
+            source_sql, source_params = receipt_prepared.lines
+            join_sql = "(" + source_sql + ") i"
+            # The prepared query owns both snapshot and current authorization.
+            # Use only its receipt evidence, including the original header.
+            fields_sql = (
+                "i.product_id,i.store_id,i.amount_unit_id AS unit_id,i.date,i.document_id,"
+                "i.document_number,i.supplier_id,i.num,i.num_occurrence,i.amount,i.sum,i.price,"
+                "i.last_seen_at,false AS linked,i.receipt_route"
+            )
+            stamp_sql, store_sql = "i.date", "i.store_id"
+            clauses, params = [], list(source_params)
+        else:
+            source_sql, source_params = receipt_lines_query(scope, spec)
+            join_sql = (
+                "(" + source_sql + ") i JOIN chaika.incoming_invoices t "
+                "ON (t.source_id,t.id)=(i.source_id,i.document_id)"
+            )
+            fields_sql = (
+                FIELDS.replace("t.supplier_id", "i.supplier_id").replace(LINKED, "false")
+                + ",i.receipt_route"
+            )
+            params = [*source_params, *params]
+    today = as_of or datetime.now(ZONE).date()
+    recent_since = recent_start(today, recent_period)
+    if kind not in {"all", "receipts"}:
+        clauses.append(linked_sql + "=%s")
+        params.append(kind == "linked")
+    if exclude_household and not receipt_prepared:
         clauses.append("NOT (i.product_id=ANY(%s::uuid[]))")
         params.append(excluded_products)
     if selection:
         product_id, store_id, unit_id, linked = selection
-        clauses.extend(["i.product_id=%s", "i.amount_unit_id=%s", LINKED + "=%s"])
+        clauses.extend(["i.product_id=%s", "i.amount_unit_id=%s", linked_sql + "=%s"])
         params.extend([product_id, unit_id, linked])
         # Explicit warehouse detail URLs remain usable; the network UI omits store_id.
         if store_id is not None:
-            clauses.append("coalesce(i.store_id,t.default_store_id)=%s")
+            clauses.append(store_sql + "=%s")
             params.append(store_id)
     where = " AND ".join(clauses)
     stats = dict(observations=0, no_previous=0, invalid=0, unchanged=0, short_history=0)
@@ -173,11 +231,11 @@ def read_purchase_prices(
         ctx.prec = 70
         if selection:
             rows = db.execute(
-                "WITH history AS (SELECT " + FIELDS + "," + STAMP + " AS stamp,"
+                "WITH history AS (SELECT " + fields_sql + "," + stamp_sql + " AS stamp,"
                 "dense_rank() OVER (ORDER BY "
-                + STAMP
+                + stamp_sql
                 + " DESC) AS position FROM "
-                + JOIN
+                + join_sql
                 + " WHERE "
                 + where
                 + ") SELECT * FROM history WHERE position<=%s "
@@ -196,16 +254,22 @@ def read_purchase_prices(
                 if item:
                     changes.append(item)
         else:
-            prepared = prepared_receipts_query(db, scope, kind, excluded_products)
+            prepared = (
+                None
+                if kind == "receipts"
+                else prepared_receipts_query(db, scope, kind, excluded_products)
+            )
+            if receipt_prepared:
+                prepared = receipt_prepared.observations
             receipts_sql, receipt_params = prepared or (
                 "SELECT i.product_id,NULL::uuid AS store_id,i.amount_unit_id AS unit_id,"
-                + LINKED
+                + linked_sql
                 + " AS linked,"
                 + STAMP
                 + " AS date,"
                 "sum(i.amount) AS amount,sum(i.sum) AS sum,"
                 "bool_and(i.amount IS NOT NULL AND i.amount>0 AND i.sum>=0) AS valid FROM "
-                + JOIN
+                + join_sql
                 + " WHERE "
                 + where
                 + " GROUP BY 1,2,3,4,5",
@@ -259,15 +323,24 @@ def read_purchase_prices(
                 item = change(key(row), now, before, stats)
                 if item:
                     changes.append(item)
-    enrich(db, scope, changes)
+    if top_increases:
+        changes = [r for r in changes if r["percent"] is not None and r["percent"] > 0]
+        if len(changes) > TOP_INCREASES:
+            # Product names break ties in the full list. Keep every candidate tied at the cutoff.
+            cutoff = nlargest(TOP_INCREASES, (r["percent"] for r in changes))[-1]
+            changes = [r for r in changes if r["percent"] >= cutoff]
+    if changes:
+        enrich(db, scope, changes)
     changes.sort(
         key=lambda r: (r["current"]["date"], r["product"], str(r["store_id"])), reverse=True
     )
-    return dict(
+    if top_increases:
+        changes = nlargest(TOP_INCREASES, changes, key=itemgetter("percent"))
+    report = dict(
         kind=kind,
         exclude_household=exclude_household,
         recent_only=recent_only and selection is None,
-        recent_days=RECENT_DAYS,
+        recent_days=(today - recent_since).days + 1,
         recent_since=recent_since.isoformat(),
         history_size=HISTORY_SIZE,
         comparison_method="weighted_previous_receipts",
@@ -278,6 +351,11 @@ def read_purchase_prices(
         rows=changes,
         stats=stats,
     )
+    if not selection and receipt_prepared and receipt_prepared.stale_prepared_at:
+        report["receipts_prepared_at"] = receipt_prepared.stale_prepared_at.astimezone(
+            UTC
+        ).isoformat()
+    return report
 
 
 def enrich(db, scope, changes):

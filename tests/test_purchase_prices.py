@@ -16,6 +16,21 @@ from app.web.purchase_prices import HOUSEHOLD_GROUP_ID, read_purchase_prices
 from app.web.repository import Repository, Scope
 
 
+@pytest.mark.parametrize(
+    ("today", "since"),
+    [
+        (date(2026, 11, 25), date(2026, 10, 25)),
+        (date(2026, 3, 31), date(2026, 2, 28)),
+        (date(2024, 3, 31), date(2024, 2, 29)),
+        (date(2026, 1, 1), date(2025, 12, 1)),
+    ],
+)
+def test_calendar_month_cutoff(today, since):
+    from app.web.purchase_prices import recent_start
+
+    assert recent_start(today, "month") == since
+
+
 @pytest.fixture
 def data(db, inventory):
     publish_inventory(db, inventory[2], date(2026, 9, 9))
@@ -69,6 +84,9 @@ def data(db, inventory):
         exclude_household=True,
         selection=None,
         recent_only=False,
+        recent_period=None,
+        as_of=date(2026, 9, 13),
+        top_increases=False,
     ):
         scope = Scope({"role": "manager"}, (), None, tuple(allowed or [store]), ())
         repo = object.__new__(Repository)
@@ -83,7 +101,9 @@ def data(db, inventory):
                 exclude_household,
                 selection,
                 recent_only=recent_only,
-                as_of=date(2026, 9, 13),
+                recent_period=recent_period,
+                as_of=as_of,
+                top_increases=top_increases,
             )
         finally:
             db.row_factory = original
@@ -95,6 +115,52 @@ def detail(read, row):
     return read(selection=(row["product_id"], row["store_id"], row["unit_id"], row["linked"]))[
         "rows"
     ][0]
+
+
+def test_top_increases_preserve_full_list_ties_and_access(data, monkeypatch):
+    from app.web import purchase_prices
+
+    receipt, read, _, _, hidden_store = data
+    assert read(top_increases=True)["rows"] == []
+    for index, value in enumerate((105, 110, 120, 120, 120, 130, 140, 150, 100, 90)):
+        product = uuid4()
+        receipt("2026-08-01", value="100", product=product)
+        latest = "2026-09-03" if value == 120 else f"2026-09-{index + 1:02}"
+        receipt(latest, value=str(value), product=product)
+    receipt("2026-09-01", product=uuid4())  # No baseline.
+    hidden = uuid4()
+    receipt("2026-08-01", value="1", product=hidden, store=hidden_store)
+    receipt("2026-09-12", value="999", product=hidden, store=hidden_store)
+
+    full = read()
+    expected = sorted(
+        (r for r in full["rows"] if r["percent"] is not None and r["percent"] > 0),
+        key=lambda r: r["percent"],
+        reverse=True,
+    )[:5]
+    enriched = []
+    enrich = purchase_prices.enrich
+
+    def record_enrichment(db, scope, rows):
+        enriched.extend(rows)
+        return enrich(db, scope, rows)
+
+    monkeypatch.setattr(purchase_prices, "enrich", record_enrichment)
+    compact = read(top_increases=True)
+    assert compact == {**full, "rows": expected}
+    assert [r["percent"] for r in compact["rows"]] == [50, 40, 30, 20, 20]
+    assert hidden not in {r["product_id"] for r in compact["rows"]}
+    assert len(enriched) == 6  # Includes all three products tied across the five-row cutoff.
+
+
+def test_top_increases_do_not_fill_empty_places_with_zero_or_negative_changes(data):
+    receipt, read, *_ = data
+    for latest in ("110", "100", "90"):
+        product = uuid4()
+        receipt("2026-09-01", value="100", product=product)
+        receipt("2026-09-02", value=latest, product=product)
+    receipt("2026-09-01", product=uuid4())
+    assert [r["percent"] for r in read(top_increases=True)["rows"]] == [10]
 
 
 def test_latest_receipt_only_with_weighted_six_prior_receipts_and_sources(data):
@@ -197,6 +263,7 @@ def test_network_combines_warehouses_before_weighting_and_preserves_access(data)
     first = receipt("2026-09-01", "2", "240", store=a)
     second = receipt("2026-09-01", "8", "1280", store=b)
     receipt("2026-09-12", "100", "90000", store=hidden)
+
     def read_network(**kw):
         return read(allowed=[a, b], **kw)
 
@@ -229,6 +296,27 @@ def test_recency_includes_sixty_calendar_days_and_excludes_future_receipts(data)
     }
     assert recent["stats"]["no_previous"] == 2
     assert len(read(recent_only=False)["rows"]) == 4
+
+
+def test_month_filters_latest_receipts_and_keeps_reference_prices(data):
+    receipt, read, *_ = data
+    boundary, old = uuid4(), uuid4()
+    for day in range(1, 7):
+        receipt(f"2026-09-{day:02d}", value="100", product=boundary)
+    receipt("2026-10-25", value="120", product=boundary)
+    receipt("2026-10-24T23:59:59", product=old)
+    options = dict(recent_period="month", as_of=date(2026, 11, 25))
+    report = read(recent_only=True, **options)
+    assert report["recent_since"] == "2026-10-25"
+    assert report["recent_days"] == 32
+    assert report["stats"]["observations"] == 1
+    (row,) = report["rows"]
+    assert row["product_id"] == boundary
+    assert row["previous"]["count"] == 6 and row["percent"] == 20
+    assert {row["product_id"] for row in read(recent_only=False, **options)["rows"]} == {
+        boundary,
+        old,
+    }
 
 
 def test_same_time_groups_preserve_duplicate_lines_and_all_documents(data):

@@ -349,3 +349,13 @@ def test_openapi_exposes_only_list_reading_and_public_field_names(tmp_path):
             and fields["cost"]["examples"] == ["123.45"]
         )
         assert not any("egais" in p.lower() for p in schema["paths"]) and not source.requests
+
+
+def test_transfer_department_access_error_is_sanitized(tmp_path):
+    data = json.dumps({"message": "Access denied to department SecretName"}).encode()
+    with TestClient(app(Source(data, statuses=[409]), tmp_path)) as client:
+        result = client.get(BASE, params=PARAMS)
+    assert result.status_code == 502
+    assert result.json()["error"]["code"] == "iiko_document_department_access_http_409"
+    assert "SecretName" not in result.text
+    assert not list(tmp_path.iterdir())

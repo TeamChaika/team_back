@@ -203,6 +203,8 @@ def runtime(db, bundle, monkeypatch):
             )
         if request.url.path.endswith("/logout"):
             return httpx.Response(states["logout"], json={"state": "logged_out"})
+        if request.url.path.endswith("/finish-read"):
+            return httpx.Response(200, json={"state": "token_cached"})
         kind = request.url.path.split("/")[-2]
         return httpx.Response(states.get(kind, 200), json=responses[kind])
 
@@ -219,6 +221,17 @@ def test_worker_orders_requests_and_publishes_three_snapshots(db, runtime):
         f"/api/v1/iiko/dictionaries/{k}/load" for k in BUNDLED_DICTIONARIES
     ] + ["/api/v1/iiko/connections/primary/logout"]
     assert db.execute("SELECT count(*) FROM chaika.raw_snapshots").fetchone()[0] == 3
+
+
+def test_worker_shared_read_retains_token_and_reports_completion(db, runtime):
+    calls, _ = runtime
+    settings = config(database_url="test-only")
+    object.__setattr__(settings, "iiko_shared_read_sessions", True)
+    result = sync.synchronize_dictionaries(settings)
+    assert calls[-1] == "/api/v1/iiko/connections/primary/finish-read"
+    assert result["counts"]["completion_ok"] is True
+    assert result["counts"]["logout_ok"] is False
+    assert result["counts"]["session_retained"] is True
 
 
 @pytest.mark.parametrize("failure", ["measure-units", "logout", "publish"])

@@ -1,6 +1,7 @@
 """Настройки из CHAIKA_* и собственного файла backend/.env."""
 
 from pathlib import Path
+from uuid import UUID
 
 from pydantic import Field, HttpUrl, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -33,8 +34,23 @@ class Settings(BaseSettings):
     iiko_password: SecretStr = SecretStr("")
     iiko_connections_file: Path | None = None
     iiko_connections_json: SecretStr = SecretStr("")
+    iiko_shared_read_sessions: bool = False
     sync_enabled: bool = False
     live_sales_enabled: bool = False
+    shift_now_italiaof2_url: str = ""
+    shift_now_italiaof2_department_id: UUID | None = None
+    shift_now_pos5_url: str = ""
+    shift_now_pos5_department_id: UUID | None = None
+    pos5_tunnel_secret: SecretStr = SecretStr("")
+    shift_now_pos_w10_url: str = ""
+    shift_now_pos_w10_department_id: UUID | None = None
+    pos_w10_tunnel_secret: SecretStr = SecretStr("")
+    shift_now_pos_teriyaki_url: str = ""
+    shift_now_pos_teriyaki_department_id: UUID | None = None
+    pos_teriyaki_tunnel_secret: SecretStr = SecretStr("")
+    shift_now_pos_panorama_url: str = ""
+    shift_now_pos_panorama_department_id: UUID | None = None
+    pos_panorama_tunnel_secret: SecretStr = SecretStr("")
     live_sales_cache_seconds: int = Field(default=300, ge=300, le=600)
     iiko_timeout_seconds: float = Field(default=15, gt=0, le=120)
     iiko_products_timeout_seconds: float = Field(default=180, gt=0, le=180)
@@ -94,6 +110,18 @@ class Settings(BaseSettings):
     iiko_olap_sales_max_response_bytes: int = Field(
         default=4 * 1024 * 1024, gt=0, le=16 * 1024 * 1024
     )
+
+    @field_validator(
+        "shift_now_italiaof2_department_id",
+        "shift_now_pos5_department_id",
+        "shift_now_pos_w10_department_id",
+        "shift_now_pos_teriyaki_department_id",
+        "shift_now_pos_panorama_department_id",
+        mode="before",
+    )
+    @classmethod
+    def empty_shift_department_is_unconfigured(cls, value: object) -> object:
+        return None if value == "" else value
 
     @field_validator("iiko_base_url", "iiko_connections_file", mode="before")
     @classmethod

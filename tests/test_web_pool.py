@@ -2,17 +2,20 @@
 
 import os
 from contextlib import contextmanager
+from threading import Event
 from uuid import uuid4
 
 import psycopg
 import pytest
 from fastapi import HTTPException
 from psycopg.rows import dict_row
+from psycopg_pool import PoolTimeout
 from test_reference_sync import bundle as bundle
 from test_reference_sync import db as db
 from test_reference_sync import stage
 
 from app.core.config import Settings
+from app.core.postgres_pool import RecoveringConnectionPool
 from app.sync_references import publish
 from app.web.repository import Repository
 
@@ -74,6 +77,77 @@ def test_pool_replaces_closed_connection(pooled_repository):
         assert connection.execute("SELECT 1 AS ok").fetchone()["ok"] == 1
 
 
+def test_login_lookup_recovers_from_stale_sessions_without_reopening_pool(
+    pooled_repository, monkeypatch
+):
+    repo = pooled_repository
+    pool = repo._pool
+
+    def reject_sql(query, *args, **kwargs):
+        if query:
+            raise psycopg.OperationalError("stale session after upstream restart")
+
+    with pool.connection() as first, pool.connection() as second:
+        for session in (first, second):
+            monkeypatch.setattr(session, "execute", reject_sql)
+
+    candidates = ("pool-recovery@example.invalid", "pool-recovery-alt@example.invalid")
+    assert repo.resolve_login_email(candidates) == candidates[0]
+    assert repo._pool is pool
+    assert first.closed and second.closed
+
+
+def test_pool_recovers_after_postgres_terminates_its_idle_sessions(pooled_repository):
+    repo = pooled_repository
+    pool = repo._pool
+    with pool.connection() as first, pool.connection() as second:
+        old_pids = [first.info.backend_pid, second.info.backend_pid]
+
+    with psycopg.connect(os.environ["CHAIKA_TEST_DATABASE_URL"], autocommit=True) as admin:
+        results = admin.execute(
+            "SELECT pg_terminate_backend(pid, 2000) FROM unnest(%s::int[]) AS pid", (old_pids,)
+        ).fetchall()
+    assert results == [(True,), (True,)]
+
+    with repo.connection() as replacement:
+        assert replacement.info.backend_pid not in old_pids
+        assert replacement.execute("SELECT 1 AS ok").fetchone()["ok"] == 1
+
+
+def test_pool_reaches_postgres_after_retries_and_waiters_expire(pooled_repository):
+    database_available = Event()
+    retries_exhausted = Event()
+
+    class InterruptedConnection(psycopg.Connection):
+        @classmethod
+        def connect(cls, *args, **kwargs):
+            if not database_available.is_set():
+                raise psycopg.OperationalError("test database is unavailable")
+            return super().connect(*args, **kwargs)
+
+    pool = RecoveringConnectionPool(
+        pooled_repository.settings.database_url.get_secret_value(),
+        connection_class=InterruptedConnection,
+        kwargs={"autocommit": True},
+        min_size=0,
+        max_size=1,
+        max_waiting=2,
+        reconnect_timeout=0,
+        reconnect_failed=lambda _: retries_exhausted.set(),
+        open=False,
+    )
+    with pool:
+        for _ in range(2):
+            retries_exhausted.clear()
+            with pytest.raises(PoolTimeout):
+                pool.getconn(timeout=0.05)
+            assert retries_exhausted.wait(2)
+
+        database_available.set()
+        with pool.connection(timeout=3) as connection:
+            assert connection.execute("SELECT 1").fetchone() == (1,)
+
+
 def test_password_completion_writes_only_active_self_with_runtime_role(db):
     active_id, disabled_id = uuid4(), uuid4()
     db.execute("SET LOCAL ROLE postgres")
@@ -96,13 +170,14 @@ def test_password_completion_writes_only_active_self_with_runtime_role(db):
 
     repo = object.__new__(Repository)
     repo._pool = Pool()
-    repo.complete_password_change(active_id)
+    with repo.changing_password(active_id):
+        pass
     assert db.execute(
         "SELECT password_change_required,password_changed_at IS NOT NULL,sections "
         "FROM chaika.web_users WHERE id=%s", (active_id,)
     ).fetchone() == (False, True, ["transfers"])
-    with pytest.raises(HTTPException) as denied:
-        repo.complete_password_change(disabled_id)
+    with pytest.raises(HTTPException) as denied, repo.changing_password(disabled_id):
+        pytest.fail("An inactive user reached Auth")
     assert denied.value.status_code == 403
     assert db.execute(
         "SELECT password_change_required,password_changed_at FROM chaika.web_users WHERE id=%s",

@@ -13,12 +13,54 @@ import httpx
 import psycopg
 
 from app.core.config import BACKEND_DIR, Settings
-from app.sync_references import SyncError
+from app.document_schedule import DocumentRetry, sync_documents
+from app.sync_references import SyncError, sync_lock_scope
 from app.web.coverage import ZONE
 
 log = logging.getLogger(__name__)
 LEADER_LOCK = 7623011091051
 API = "http://127.0.0.1:8010"
+
+
+class ExternalCollector:
+    """Popen-compatible observation only; Docker owns the external process."""
+
+    def poll(self):
+        try:
+            with httpx.stream(
+                "GET",
+                API + "/api/v1/health",
+                timeout=1,
+                trust_env=False,
+                follow_redirects=False,
+            ) as response:
+                return None if response.status_code == 200 else 1
+        except httpx.HTTPError:
+            return 1
+
+
+def start_collector():
+    if (
+        os.environ.get("CHAIKA_RUNTIME_ROLE") == "worker"
+        and os.environ.get("CHAIKA_EXTERNAL_COLLECTOR") == "1"
+    ):
+        return ExternalCollector()
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8010",
+            "--workers",
+            "1",
+            "--no-access-log",
+        ],
+        cwd=BACKEND_DIR,
+    )
 
 
 @dataclass(frozen=True)
@@ -49,11 +91,10 @@ class Job:
         )
 
 
-JOBS = (
+_STANDARD_JOBS = (
     Job("purchase_impact", "Закупочные цены и недельное влияние", minute=0),
     Job("sales", "Продажи OLAP · вчера", 6, 0),
     Job("low_markup", "Отчёт по наценке · вчера", 9, 0),
-    Job("anomaly_alerts", "Алерты по аномалиям в Telegram", minute=50),
     Job("documents", "Накладные, списания и перемещения · вчера и сегодня", minute=10),
     Job("events", "События всех RMS · последние 7 дней", minute=20),
     Job("balances", "Остатки на складах", minute=30),
@@ -66,6 +107,20 @@ JOBS = (
     Job("money_balances", "Денежные балансы", 7, 0),
     Job("sales_history", "Продажи OLAP · открытые 60 дней", 2, 0),
 )
+
+
+def _schedule():
+    if os.environ.get("RESTCONTROL_RUNTIME_MODE") == "tenant":
+        return _STANDARD_JOBS
+    return (
+        Job("purchase_morning", "Остатки для закупок на 09:00", 9, 0),
+        *_STANDARD_JOBS,
+        Job("anomaly_alerts", "Оповещения об отклонениях в Telegram", minute=50),
+        Job("purchase_history", "Остатки перед поступлениями", minute=35),
+    )
+
+
+JOBS = _schedule()
 
 PURCHASE_IMPACT_INPUT_JOBS = frozenset(
     (
@@ -87,10 +142,15 @@ def prepare_purchase_impact(settings, stop, *, strict=False):
         return
     from app.purchase_impact_precompute import ensure_prepared as prepare_impact
     from app.purchase_prices_precompute import ensure_prepared as prepare_prices
+    from app.purchase_receipts_precompute import ensure_prepared as prepare_receipts
     from app.sync_sales_history import error_code
 
     failure = None
-    for name, prepare in (("purchase_prices", prepare_prices), ("purchase_impact", prepare_impact)):
+    for name, prepare in (
+        ("purchase_receipts", prepare_receipts),
+        ("purchase_prices", prepare_prices),
+        ("purchase_impact", prepare_impact),
+    ):
         if stop.is_set():
             break
         try:
@@ -118,10 +178,14 @@ class CaptureStop:
         self.local.set()
 
 
-def run_job(job, slot, settings, stop, *, namespace="scheduled"):
+def run_job(job, slot, settings, stop, *, namespace="scheduled", progress_db=None):
+    with sync_lock_scope(job.key, stop if namespace == "scheduled" else None):
+        return _run_job(job, slot, settings, stop, namespace, progress_db)
+
+
+def _run_job(job, slot, settings, stop, namespace, progress_db):
     # All existing loaders take the same database advisory lock and release iiko tokens.
     from app.services.sync_jobs import ROOT
-    from app.sync_invoices import HistoryRequest, synchronize_histories
 
     day = slot.astimezone(ZONE).date()
     yesterday = day - timedelta(days=1)
@@ -130,6 +194,12 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled"):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     if job.key == "purchase_impact":
         prepare_purchase_impact(settings, stop, strict=True)
+    elif job.key in {"purchase_morning", "purchase_history"}:
+        if os.environ.get("RESTCONTROL_RUNTIME_MODE") == "tenant":
+            raise SyncError("purchase_stock_primary_only")
+        from app.purchase_stock_capture import capture
+
+        capture(settings, stop, day=day if job.key == "purchase_morning" else None)
     elif job.key == "low_markup":
         from app.low_markup_delivery import run_reports
 
@@ -147,15 +217,25 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled"):
             if stop.is_set():
                 raise SyncError("scheduled_sync_interrupted")
             end = min(first + timedelta(days=6), yesterday)
-            result = synchronize_history(
-                settings,
-                first,
-                end,
-                CaptureStop(stop),
-                directory=root / first.isoformat(),
-                reports=root / "raw",
-                refresh=True,
-            )
+            # Scheduled batches already wait inside the lock. Preserve manual backoff.
+            attempts = 1 if namespace == "scheduled" else 5
+            for attempt in range(attempts):
+                try:
+                    result = synchronize_history(
+                        settings,
+                        first,
+                        end,
+                        CaptureStop(stop),
+                        directory=root / first.isoformat(),
+                        reports=root / "raw",
+                        refresh=True,
+                    )
+                    break
+                except SyncError as error:
+                    if str(error) != "sync_already_running" or attempt + 1 == attempts:
+                        raise
+                    if stop.wait(2**attempt):
+                        raise SyncError("scheduled_sync_interrupted") from None
             if result["status"] != "succeeded":
                 raise SyncError("scheduled_sales_incomplete")
             first = end + timedelta(days=1)
@@ -166,27 +246,12 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled"):
         synchronize_filters(settings, stop)
     elif job.key in {"documents", "document_history"}:
         start = day - timedelta(days=59) if job.key == "document_history" else yesterday
-        # Release the source lock between days so live reports can run too.
-        for offset in range((day - start).days + 1):
-            if stop.is_set():
-                raise SyncError("scheduled_sync_interrupted")
-            target = start + timedelta(days=offset)
-            synchronize_histories(
-                settings,
-                API,
-                target,
-                target,
-                [
-                    HistoryRequest(resource, root / f"{target}-{resource}.json")
-                    for resource in (
-                        "incoming_invoices",
-                        "writeoffs",
-                        "outgoing_invoices",
-                        "transfers",
-                    )
-                ],
-                stop,
-            )
+        try:
+            sync_documents(progress_db, job.key, slot, start, day, settings, API, root, stop)
+        finally:
+            # An unrelated export can fail after new receipts have already committed.
+            prepare_purchase_impact(settings, stop)
+        return
     elif job.key == "events":
         from app.sync_event_history import synchronize_history
 
@@ -249,7 +314,7 @@ def run_job(job, slot, settings, stop, *, namespace="scheduled"):
         prepare_purchase_impact(settings, stop)
 
 
-def run_due(db, settings, stop, *, now=None, execute=run_job, manual=False):
+def run_due(db, settings, stop, *, now=None, execute=None, manual=False):
     from app.manual_sync import job_lock, run_one
 
     now = now or datetime.now(UTC)
@@ -285,7 +350,10 @@ def run_due(db, settings, stop, *, now=None, execute=run_job, manual=False):
                 (job.key, slot),
             )
         try:
-            execute(job, slot, settings, stop)
+            if execute is None:
+                run_job(job, slot, settings, stop, progress_db=db)
+            else:
+                execute(job, slot, settings, stop)
         except Exception as error:
             from app.sync_sales_history import error_code
 
@@ -293,8 +361,8 @@ def run_due(db, settings, stop, *, now=None, execute=run_job, manual=False):
             db.execute(
                 "UPDATE chaika.scheduled_sync_runs SET status='failed',"
                 "finished_at=now(),error_code=%s,"
-                "next_retry_at=now()+interval '5 minutes' WHERE job=%s AND slot=%s",
-                (code, job.key, slot),
+                "next_retry_at=coalesce(%s,now()+interval '5 minutes') WHERE job=%s AND slot=%s",
+                (code, error.retry_at if isinstance(error, DocumentRetry) else None, job.key, slot),
             )
             from app.support_background import capture_failure
 
@@ -329,26 +397,22 @@ def main():
     stop = Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-    collector = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "app.main:app",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "8010",
-            "--no-access-log",
-        ],
-        cwd=BACKEND_DIR,
-    )
+    collector = start_collector()
+    external = isinstance(collector, ExternalCollector)
+    from app.purchase_digest_delivery import start_worker as start_purchase_digest
+
+    purchase_digest = start_purchase_digest(settings, stop)
     try:
         for _ in range(30):
-            if stop.is_set() or collector.poll() is not None:
+            if stop.is_set() or (not external and collector.poll() is not None):
                 return
             try:
-                if httpx.get(API + "/api/v1/health", timeout=2).status_code == 200:
+                healthy = (
+                    collector.poll() is None
+                    if external
+                    else httpx.get(API + "/api/v1/health", timeout=2).status_code == 200
+                )
+                if healthy:
                     break
             except httpx.HTTPError:
                 pass
@@ -389,13 +453,16 @@ def main():
             if collector.poll() is not None:
                 raise SyncError("scheduler_collector_stopped")
     finally:
+        stop.set()
+        purchase_digest.join(timeout=25)
         close_primary(support)
-        collector.terminate()
-        try:
-            collector.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            collector.kill()
-            collector.wait()
+        if not external:
+            collector.terminate()
+            try:
+                collector.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                collector.kill()
+                collector.wait()
 
 
 def supervise():

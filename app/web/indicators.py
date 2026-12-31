@@ -30,7 +30,8 @@ from pydantic import (
 from app.integrations.iiko.client import IikoClient
 from app.integrations.iiko.errors import IikoError
 from app.services.iiko_auth import IikoAuthService
-from app.sync_references import reference_lock
+from app.services.shared_reports import SharedReports
+from app.sync_references import SyncError, reference_lock, shared_report_lock
 from app.sync_sales_history import FixedReport, error_code
 from app.web.coverage import ZONE
 from app.web.sync_policy import SyncPolicy, guard_requests
@@ -176,8 +177,9 @@ def request_body(query, ids, fields, start, end, *, stores=None):
     }
 
 
-def collect_reports(settings, bodies):
-    """One licensed session, sequential queries and confirmed logout on every exit."""
+def collect_reports(settings, bodies, *, validate_source=None, consume=None):
+    """Sequential queries using the configured owner of the licensed session."""
+    shared = getattr(settings, "iiko_shared_read_sessions", False)
     with (
         psycopg.connect(
             settings.database_url.get_secret_value(),
@@ -185,39 +187,52 @@ def collect_reports(settings, bodies):
             connect_timeout=10,
             application_name="chaika-indicators",
         ) as db,
-        reference_lock(db),
+        shared_report_lock(db) if shared else reference_lock(db),
     ):
         guard_requests(db, bodies)
-        try:
-            response = httpx.post(
-                "http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout",
-                timeout=10,
-                trust_env=False,
-            )
-            response.raise_for_status()
-            if response.json().get("state") != "logged_out":
-                raise IikoError("iiko_session_unknown", "Выход из iiko не подтверждён.")
-        except httpx.ConnectError:
-            pass
-        with TemporaryDirectory(prefix="chaika-indicators-") as directory:
+        if validate_source is not None:
+            validate_source(db, settings)
+        if not shared:
+            try:
+                response = httpx.post(
+                    "http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout",
+                    timeout=10,
+                    trust_env=False,
+                )
+                response.raise_for_status()
+                if response.json().get("state") != "logged_out":
+                    raise IikoError("iiko_session_unknown", "Выход из iiko не подтверждён.")
+            except httpx.ConnectError:
+                pass
+        with TemporaryDirectory(prefix="chaika-portal-olap-") as directory:
 
             async def collect():
-                client = IikoClient(settings)
-                auth = IikoAuthService(settings, client)
+                client = SharedReports(settings) if shared else IikoClient(settings)
+                auth = client if shared else IikoAuthService(settings, client)
                 try:
                     results = []
                     for index, body in enumerate(bodies):
                         path = Path(directory) / f"{index}.json"
                         await auth.download_daily_sales(path, query=FixedReport(body))
                         payload = json.loads(path.read_bytes(), parse_float=Decimal)
-                        if not isinstance(payload.get("data"), list):
+                        if not isinstance(payload, dict) or not isinstance(
+                            payload.get("data"), list
+                        ):
                             raise ValueError("invalid_indicator_report")
-                        results.append(payload["data"])
+                        if consume is None:
+                            results.append(payload["data"])
+                        else:
+                            if payload.get("summary") not in (None, []):
+                                raise ValueError("unexpected_sales_report_summary")
+                            consume(payload["data"], body)
+                        path.unlink()
                     return results
                 finally:
                     try:
                         try:
-                            if (await auth.logout()).state != "logged_out":
+                            status = await auth.finish_read() if shared else await auth.logout()
+                            accepted = {"logged_out", "token_cached"} if shared else {"logged_out"}
+                            if status.state not in accepted:
                                 raise ValueError("logout_not_confirmed")
                         except Exception as error:
                             raise IikoError(
@@ -300,7 +315,9 @@ class IndicatorService:
         store=None,
         repository=None,
         utcnow=None,
+        persistent_refresh_enabled=True,
     ):
+        self.persistent_refresh_enabled = persistent_refresh_enabled
         self.policy_reader = policy_reader or SyncPolicy
         self.settings = settings
         self.fetch, self.clock = fetch, clock
@@ -308,6 +325,7 @@ class IndicatorService:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="indicators")
         self.cache = OrderedDict()
         self.session_unknown = False
+        self.session_lock = Lock()
         self.store, self.repository = store, repository
         self.utcnow = utcnow or (lambda: datetime.now(UTC))
         self.stop = Event()
@@ -316,7 +334,7 @@ class IndicatorService:
         self.last_warm = None
 
     def start(self):
-        if self.store is not None and self.thread is None:
+        if self.persistent_refresh_enabled and self.store is not None and self.thread is None:
             self.thread = Thread(target=self._run, name="indicator-refresh", daemon=True)
             self.thread.start()
 
@@ -392,6 +410,8 @@ class IndicatorService:
             self.store.failure(key, token, error_code(error))
 
     def _schedule(self, key):
+        if not self.persistent_refresh_enabled:
+            return
         with self.guard:
             self.pending = {k: f for k, f in self.pending.items() if not f.done()}
             if key not in self.pending and len(self.pending) < 48:
@@ -477,27 +497,38 @@ class IndicatorService:
             raise HTTPException(403, "Нет доступных ресторанов.")
         return ids
 
+    def licensed_report(self, fetch, *args, **kwargs):
+        """Share the primary session quarantine across all portal OLAP requests."""
+        if not self.session_lock.acquire(blocking=False):
+            raise SyncError("sync_already_running")
+        try:
+            if self.session_unknown:
+                raise IikoError("iiko_session_unknown", "Выход из iiko не подтверждён.")
+            try:
+                return fetch(*args, **kwargs)
+            except Exception as error:
+                if error_code(error) == "iiko_session_unknown" and not getattr(
+                    self.settings, "iiko_shared_read_sessions", False
+                ):
+                    self.session_unknown = True
+                raise
+        finally:
+            self.session_lock.release()
+
     def _fetch(self, query, ids, inputs, stores=None):
-        if self.session_unknown:
-            raise IikoError("iiko_session_unknown", "Выход из iiko не подтверждён.")
         try:
             options = {"stores": stores} if stores is not None else {}
-            return self.fetch(self.settings, query, ids, inputs, **options), self.clock()
+            data = self.licensed_report(self.fetch, self.settings, query, ids, inputs, **options)
+            return data, self.clock()
         except Exception as error:
-            if error_code(error) == "iiko_session_unknown":
-                self.session_unknown = True
             log.warning("Indicator unavailable: %s", error_code(error))
             raise
 
     def _fetch_options(self, query, ids, stores, field):
-        if self.session_unknown:
-            raise IikoError("iiko_session_unknown", "Выход из iiko не подтверждён.")
-        try:
-            return fetch_warehouse_options(self.settings, query, ids, stores, field), self.clock()
-        except Exception as error:
-            if error_code(error) == "iiko_session_unknown":
-                self.session_unknown = True
-            raise
+        data = self.licensed_report(
+            fetch_warehouse_options, self.settings, query, ids, stores, field
+        )
+        return data, self.clock()
 
     def warehouse_options(self, scope, query, field):
         """Bounded asynchronous cache; pending/error results never use venue options."""

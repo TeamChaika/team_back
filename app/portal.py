@@ -1,9 +1,12 @@
 """Public website API; integration routes stay on the private collector."""
 
 import asyncio
+import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, datetime
+from functools import partial
 from time import perf_counter
 from typing import Annotated, Literal
 from uuid import UUID
@@ -22,13 +25,19 @@ from app.core.config import Settings
 from app.documents.config import DocumentSettings
 from app.documents.service import DocumentService
 from app.manual_sync import RunRequest
+from app.runtime_roles import collector_ready, database_ready, runtime_role, stage_app
 from app.schemas.sales_drilldown import DiscountDetailsQuery
 from app.services.order_topology import read_topology
 from app.services.sales_drilldown import discount_details
+from app.services.shared_reports import wait_for_collector
 from app.services.sync_jobs import SyncJobError
 from app.web.action_center import read_action_center
 from app.web.administration import create_admin_router
-from app.web.assistant import AssistantSettings, Message, answer_question
+from app.web.assistant import Context as AssistantContext
+from app.web.assistant import DataTools, Message, answer_question
+from app.web.assistant_briefing import daily_briefing
+from app.web.assistant_integration import can_manage_timeweb, current_settings
+from app.web.assistant_stock import stock_client
 from app.web.assistant_store import AssistantStore
 from app.web.auth import ACCESS_COOKIE, REFRESH_COOKIE, Auth, Login, LoginLimiter, login_candidates
 from app.web.commercial_invoices import create_commercial_invoices_router
@@ -36,12 +45,17 @@ from app.web.coverage import ZONE
 from app.web.deposits import DepositsClient, create_deposits_router
 from app.web.documents import DocumentsClient, create_documents_router
 from app.web.employees import EmployeeCommand, EmployeeEditor, owner
-from app.web.indicators import IndicatorQuery, IndicatorService, catalog
+from app.web.finance_routes import create_finance_router
+from app.web.ha_bridge import create_ha_bridge_router
+from app.web.indicators import IndicatorQuery, IndicatorService, catalog, collect_reports
+from app.web.kitchen_heatmap import AccountingDate, KitchenHeatmap, heatmap_enabled, kitchen_heatmap
 from app.web.live_sales import LiveSales
 from app.web.password_policy import require_personal_password
 from app.web.password_recovery import create_recovery_router
 from app.web.permissions import (
+    FINANCE_SECTIONS,
     IIKO_SECTIONS,
+    finance_level,
     require_admin,
     require_section,
     require_warehouse_section,
@@ -51,8 +65,13 @@ from app.web.permissions import (
 )
 from app.web.plans import read_plans
 from app.web.profile import create_profile_router
-from app.web.repository import Repository, Scope, serial
+from app.web.repository import NoRestaurants, Repository, Scope, serial
 from app.web.settings import WebSettings
+from app.web.shift_last_known import PostgresShiftLastKnown
+from app.web.shift_now import ShiftNow, create_shift_now_router
+from app.web.telegram_shift import create_telegram_shift_router
+
+logger = logging.getLogger(__name__)
 
 
 def create_portal(
@@ -66,14 +85,26 @@ def create_portal(
     assistant_transport=None,
     employee_editor=None,
     indicator_service=None,
+    kitchen_heatmap_fetch=None,
+    shift_now_service=None,
     deposits_transport=None,
     documents_transport=None,
     document_service=None,
     document_settings=None,
 ):
+    role = runtime_role()
+    if role == "stage":
+        return stage_app()
     settings = settings or Settings()
+    if role == "api" and not (settings.sync_enabled and settings.iiko_shared_read_sessions):
+        raise ValueError("API role requires sync and shared read sessions.")
     web = web_settings or WebSettings()
     repo = repository or Repository(settings)
+    shift_now = shift_now_service or ShiftNow(
+        settings,
+        policy_reader=getattr(repo, "sync_policy", None),
+        last_known_store=PostgresShiftLastKnown(settings) if repository is None else None,
+    )
     ip_limiter = LoginLimiter(web.max_ip_login_attempts)
     account_limiter = LoginLimiter(web.max_login_attempts)
     chats = assistant_store or AssistantStore(repo)
@@ -90,6 +121,7 @@ def create_portal(
         policy_reader=getattr(repo, "sync_policy", None),
         store=PostgresIndicatorCache(settings) if repository is None else None,
         repository=repo,
+        persistent_refresh_enabled=role != "api",
     )
     document_config = document_settings or DocumentSettings()
 
@@ -110,27 +142,62 @@ def create_portal(
 
         async def start_background():
             nonlocal scheduler
-            # Warm the shared intraday cache before long-running background syncs start.
+            if (
+                settings.sync_enabled
+                and settings.iiko_shared_read_sessions
+                and not shutdown_requested.is_set()
+            ):
+                from app.scheduler import start_process
+
+                scheduler = start_process()
+                ready = await wait_for_collector()
+                if shutdown_requested.is_set():
+                    return
+                # The indicator worker has its own retry cycle even if startup is slow.
+                if hasattr(indicators, "start"):
+                    indicators.start()
+                if not ready:
+                    return
+            # Standalone mode can also warm the cache before starting any syncs.
             if live_sales:
                 try:
                     await run_in_threadpool(live_sales.get)
                 except HTTPException:
                     pass  # LiveSales logs the fixed error code; requests can retry later.
-            if settings.sync_enabled and not shutdown_requested.is_set():
+            if settings.sync_enabled and scheduler is None and not shutdown_requested.is_set():
                 from app.scheduler import start_process
 
                 scheduler = start_process()
 
         background = None
         document_worker = None
+        auto_receipts = None
+        stop_receipts = asyncio.Event()
         try:
             if repository is None:
                 await run_in_threadpool(repo.open)
-            if hasattr(indicators, "start"):
-                indicators.start()
-            background = asyncio.create_task(start_background())
             if (
-                web.documents_enabled
+                role != "api"
+                and hasattr(indicators, "start")
+                and not (settings.sync_enabled and settings.iiko_shared_read_sessions)
+            ):
+                indicators.start()
+            if role != "api":
+                background = asyncio.create_task(start_background())
+            if (
+                role != "api"
+                and document_service is None
+                and document_config.native_enabled
+                and web.documents_enabled
+            ):
+                from app.documents.runtime import schedule_auto_receipts
+
+                auto_receipts = asyncio.create_task(
+                    schedule_auto_receipts(app.state.documents, stop_receipts)
+                )
+            if (
+                role != "api"
+                and web.documents_enabled
                 and document_config.native_enabled
                 and document_config.worker_enabled
             ):
@@ -140,6 +207,9 @@ def create_portal(
             yield
         finally:
             shutdown_requested.set()
+            if auto_receipts is not None:
+                stop_receipts.set()
+                await auto_receipts
             if document_worker is not None:
                 document_worker.cancel()
                 await asyncio.gather(document_worker, return_exceptions=True)
@@ -158,6 +228,7 @@ def create_portal(
                 await app.state.documents.client.aclose()
             if hasattr(indicators, "close"):
                 await run_in_threadpool(indicators.close)
+            await run_in_threadpool(shift_now.close)
             if repository is None:
                 await run_in_threadpool(repo.close)
             await run_in_threadpool(app.state.support_capture.close)
@@ -174,7 +245,7 @@ def create_portal(
         CORSMiddleware,
         allow_origins=[web.origin],
         allow_credentials=True,
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "PUT", "PATCH"],
         allow_headers=["Content-Type"],
         expose_headers=["X-Request-ID"],
     )
@@ -209,6 +280,9 @@ def create_portal(
 
     @app.exception_handler(psycopg.Error)
     async def database_error(request, exc):
+        logger.warning(
+            "portal_database_error type=%s sqlstate=%s", type(exc).__name__, exc.sqlstate or "-"
+        )
         return JSONResponse(
             status_code=503,
             content={"detail": "База данных временно недоступна. Повторите запрос позже."},
@@ -225,7 +299,6 @@ def create_portal(
         started = perf_counter()
         user_id = await request.app.state.auth.user(request.cookies.get(ACCESS_COOKIE))
         authenticated = perf_counter()
-        import os
 
         from app.support.models import Context
 
@@ -246,6 +319,11 @@ def create_portal(
             scope.user.get("display_name", "Сотрудник"),
         )
         require_personal_password(scope.user)
+        if os.getenv("RESTCONTROL_RUNTIME_MODE") == "tenant":
+            if request.url.path in {"/api/menu-engineering", "/api/plans", "/api/action-center"}:
+                raise HTTPException(404, "Раздел недоступен.")
+            if request.url.path.startswith("/api/assistant/"):
+                require_section(scope.user, "purchase-prices")
         require_section(scope.user, section_for_path(request.url.path))
         require_warehouse_section(scope, section_for_path(request.url.path))
         request.state.timings = [
@@ -256,11 +334,29 @@ def create_portal(
 
     Access = Annotated[Scope, Depends(access)]
 
+    async def report_access(scope: Access, sync_only: bool = False, include_archived: bool = True):
+        if sync_only or (not include_archived and not scope.selection_ids):
+            return await run_in_threadpool(
+                repo.implicit_report_scope,
+                scope,
+                sync_only=sync_only,
+                include_archived=include_archived,
+            )
+        return scope
+
+    ReportAccess = Annotated[Scope, Depends(report_access)]
+
+    def identity_scope(user_id):
+        try:
+            return repo.portal_scope(user_id)
+        except NoRestaurants as exc:
+            # Only login and personal password routes use this. No business grants.
+            return Scope({**exc.identity, "identity_only": True}, (), None, (), ())
+
     async def portal_access(request: Request):
         started = perf_counter()
         user_id = await request.app.state.auth.user(request.cookies.get(ACCESS_COOKIE))
         authenticated = perf_counter()
-        import os
 
         from app.support.models import Context
 
@@ -270,7 +366,11 @@ def create_portal(
             str(user_id),
             "Сотрудник",
         )
-        scope = await run_in_threadpool(repo.portal_scope, user_id)
+        personal = (request.method, request.url.path) in {
+            ("GET", "/api/me"),
+            ("POST", "/api/profile/password"),
+        }
+        scope = await run_in_threadpool(identity_scope if personal else repo.portal_scope, user_id)
         context = request.state.support_context
         request.state.support_context = Context(
             context.company_id,
@@ -278,10 +378,7 @@ def create_portal(
             context.actor_id,
             scope.user.get("display_name", "Сотрудник"),
         )
-        if (request.method, request.url.path) not in {
-            ("GET", "/api/me"),
-            ("POST", "/api/profile/password"),
-        }:
+        if not personal:
             require_personal_password(scope.user)
         request.state.timings = [
             ("auth", (authenticated - started) * 1000),
@@ -298,11 +395,15 @@ def create_portal(
         return scope
 
     app.include_router(create_deposits_router(deposit_access, repo))
+    app.include_router(create_finance_router(access, repo, live_sales))
+    app.include_router(create_shift_now_router(access, shift_now))
+    app.include_router(create_telegram_shift_router(repo, web, shift_now))
     app.include_router(create_documents_router(portal_access))
     app.include_router(create_commercial_invoices_router(portal_access))
     app.include_router(create_admin_router(portal_access, repo, web))
     app.include_router(create_profile_router(portal_access, repo))
     app.include_router(create_recovery_router(repo, web, transport=auth_transport))
+    app.include_router(create_ha_bridge_router(repo, live_sales, web))
 
     def check_period(start, end):
         if start > end or (end - start).days > 30 or end > datetime.now(ZONE).date():
@@ -312,6 +413,23 @@ def create_portal(
     async def health():
         # Liveness only; this does not certify Supabase, data freshness or permissions.
         return {"status": "ok"}
+
+    if role == "api":
+
+        @app.get("/api/ready", include_in_schema=False)
+        async def ready(db_only: bool = False):
+            try:
+                async with asyncio.timeout(5):
+                    ok = await run_in_threadpool(database_ready, repo)
+                    if ok and not db_only:
+                        ok = await collector_ready(settings)
+            except TimeoutError:
+                ok = False
+            return JSONResponse(
+                {"status": "ok" if ok else "unavailable"},
+                status_code=200 if ok else 503,
+                headers={"Cache-Control": "no-store"},
+            )
 
     @app.post("/api/auth/login")
     async def login(payload: Login, request: Request, response: Response):
@@ -331,7 +449,7 @@ def create_portal(
             json={"email": email, "password": payload.password.get_secret_value()},
         )
         user_id = await auth.user(result["access_token"])
-        scope = await run_in_threadpool(repo.portal_scope, user_id)
+        scope = await run_in_threadpool(identity_scope, user_id)
         auth.cookies(response, result)
         return {
             "name": scope.user["display_name"],
@@ -349,7 +467,7 @@ def create_portal(
             "POST", "token?grant_type=refresh_token", json={"refresh_token": token}
         )
         user_id = await auth.user(result["access_token"])
-        scope = await run_in_threadpool(repo.portal_scope, user_id)
+        scope = await run_in_threadpool(identity_scope, user_id)
         auth.cookies(response, result)
         return {
             "status": "ok",
@@ -378,6 +496,8 @@ def create_portal(
                         },
                         status_code=503,
                     )
+            finally:
+                auth.invalidate_token(token)
         for name in (ACCESS_COOKIE, REFRESH_COOKIE):
             response.delete_cookie(
                 name, path="/", secure=web.secure_cookie, httponly=True, samesite="strict"
@@ -386,13 +506,13 @@ def create_portal(
 
     @app.get("/api/me")
     def me(scope: PortalAccess):
-        if scope.user.get("password_change_required"):
+        if scope.user.get("password_change_required") or scope.user.get("identity_only"):
             return {
                 "user": {
                     "id": str(scope.user["id"]),
                     "display_name": scope.user["display_name"],
                     "role": scope.user["role"],
-                    "password_change_required": True,
+                    "password_change_required": bool(scope.user.get("password_change_required")),
                 },
                 "departments": [],
                 "sales_dates": [],
@@ -401,7 +521,10 @@ def create_portal(
                 "modules": [],
                 "can_manage": False,
                 "documents_enabled": False,
+                "profit_loss_access": None,
                 "live_sales_enabled": False,
+                "kitchen_heatmap_enabled": False,
+                "shift_now_enabled": False,
                 "today": datetime.now(ZONE).date().isoformat(),
             }
         return {
@@ -412,22 +535,47 @@ def create_portal(
             },
             "warehouse_capabilities": warehouse_capabilities(scope),
             "today": datetime.now(ZONE).date().isoformat(),
+            "profit_loss_access": finance_level(scope.user),
             "live_sales_enabled": (
                 bool(live_sales) or (scope.warehouse_restricted and bool(scope.store_ids))
             )
-            and bool(IIKO_SECTIONS.intersection(sections_for(scope.user))),
+            and bool((IIKO_SECTIONS - FINANCE_SECTIONS).intersection(sections_for(scope.user))),
+            "kitchen_heatmap_enabled": (
+                heatmap_enabled(settings)
+                and "sales" in sections_for(scope.user)
+                and (not scope.warehouse_restricted or bool(scope.store_ids))
+            ),
+            "shift_now_enabled": bool(shift_now.venues(scope)),
             "sections": sections_for(scope.user),
             "can_manage": bool(scope.user.get("is_portal_admin")),
+            **({"can_manage_timeweb": True} if can_manage_timeweb(scope.user) else {}),
             "low_markup_reports_enabled": bool(scope.user.get("is_portal_admin")),
+            "purchase_digest_enabled": bool(scope.user.get("is_portal_admin")),
+            "anomaly_alerts_enabled": (
+                bool(scope.user.get("is_portal_admin"))
+                and not scope.warehouse_restricted
+                and os.getenv("RESTCONTROL_RUNTIME_MODE") != "tenant"
+            ),
+            "warehouse_purchases_enabled": os.getenv("RESTCONTROL_RUNTIME_MODE") != "tenant",
             "documents_enabled": web.documents_enabled,
             "modules": (["iiko"] if IIKO_SECTIONS.intersection(sections_for(scope.user)) else [])
             + (["deposits"] if "deposits" in sections_for(scope.user) else []),
         }
 
+    @app.get("/api/sales/kitchen/heatmap")
+    def prepared_portions(
+        scope: Access,
+        department_id: Annotated[list[UUID], Query(min_length=1, max_length=1)],
+        date_from: AccountingDate,
+        date_to: AccountingDate,
+    ) -> KitchenHeatmap:
+        fetch = partial(indicators.licensed_report, kitchen_heatmap_fetch or collect_reports)
+        return kitchen_heatmap(settings, scope, department_id[0], date_from, date_to, fetch=fetch)
+
     @app.get("/api/sales/{kind}")
     def sales(
         kind: str,
-        scope: Access,
+        scope: ReportAccess,
         start: date,
         end: date,
         dish_id: Annotated[str | None, Query(max_length=200)] = None,
@@ -498,68 +646,93 @@ def create_portal(
         end: date,
         granularity: Literal["day", "week", "month"] = "day",
         include_archived: bool = False,
+        view: Literal["full", "trend"] = "full",
+        sync_only: bool = False,
         compare: Literal["previous", "yoy"] = "previous",
     ):
-        scope = repo.analytics_scope(scope, include_archived)
+        if sync_only:
+            scope = repo.implicit_report_scope(
+                scope, sync_only=True, include_archived=include_archived
+            )
+        else:
+            scope = repo.analytics_scope(scope, include_archived)
         check_period(start, end)
         if compare == "previous" and start.toordinal() <= (end - start).days + 1:
             raise HTTPException(422, "Для выбранной даты невозможно определить предыдущий период.")
         if compare == "yoy" and start.year <= 2000:
             raise HTTPException(422, "Для выбранной даты невозможно определить прошлый год.")
         extra = {"compare": compare} if compare != "previous" else {}
+        bundle, metadata = None, None
         if (
             live_sales
             and not scope.warehouse_restricted
             and start <= datetime.now(ZONE).date() <= end
         ):
             bundle, metadata = live_sales.get(scope)
-            return {
-                **repo.overview(scope, start, end, granularity, live_bundle=bundle, **extra),
-                "live": metadata,
-            }
-        return repo.overview(scope, start, end, granularity, **extra)
+        result = repo.overview(
+            scope, start, end, granularity, live_bundle=bundle,
+            trend_only=view == "trend", **extra,
+        )
+        return {**result, "live": metadata} if metadata is not None and view == "full" else result
 
     @app.get("/api/menu-engineering")
     def menu_engineering(
-        scope: Access,
+        scope: ReportAccess,
         start: date,
         end: date,
-        include_archived: bool = False,
     ):
-        scope = repo.analytics_scope(scope, include_archived)
         check_period(start, end)
         return repo.menu_engineering(scope, start, end)
 
     @app.get("/api/action-center")
-    def action_center(request: Request, scope: Access):
+    def action_center(request: Request, scope: ReportAccess):
         return read_action_center(repo, scope, getattr(request.app.state, "documents", None))
 
     @app.get("/api/plans")
-    def plans(scope: Access, month: str | None = None):
+    def plans(scope: ReportAccess, month: str | None = None):
         return read_plans(repo, scope, month)
 
     @app.get("/api/purchase-prices")
     def purchase_prices(
-        scope: Access,
-        kind: Literal["unlinked", "linked", "all"] = "unlinked",
+        scope: ReportAccess,
+        kind: Literal["unlinked", "linked", "all", "receipts", "warehouse"] = "unlinked",
         exclude_household: bool = True,
         recent_only: bool = True,
+        recent_period: Literal["month"] | None = None,
         include_impact: bool = False,
+        view: Literal["full", "top_increases"] = "full",
     ):
+        if kind == "warehouse" and os.getenv("RESTCONTROL_RUNTIME_MODE") == "tenant":
+            raise HTTPException(404, "Сравнение закупок по складам недоступно.")
         return repo.purchase_prices(
-            scope, kind, exclude_household, recent_only=recent_only, include_impact=include_impact
+            scope,
+            kind,
+            exclude_household,
+            recent_only=recent_only,
+            recent_period=recent_period,
+            include_impact=include_impact,
+            top_increases=view == "top_increases",
         )
 
     @app.get("/api/purchase-prices/history")
     def purchase_price_history(
-        scope: Access,
+        scope: ReportAccess,
         product_id: UUID,
         unit_id: UUID,
+        kind: Literal["all", "unlinked", "linked", "receipts", "warehouse"] = "all",
         linked: bool = False,
         store_id: UUID | None = None,
+        document_id: UUID | None = None,
     ):
+        if kind == "warehouse" and os.getenv("RESTCONTROL_RUNTIME_MODE") == "tenant":
+            raise HTTPException(404, "Сравнение закупок по складам недоступно.")
+        if kind == "warehouse" and (store_id is None or linked):
+            raise HTTPException(422, "Выберите склад получения.")
+        if document_id is not None and kind != "warehouse":
+            raise HTTPException(422, "Выбор накладной доступен в режиме по складам.")
         report = repo.purchase_prices(
-            scope, "all", False, (product_id, store_id, unit_id, linked), recent_only=False
+            scope, kind, False, (product_id, store_id, unit_id, linked), recent_only=False,
+            **({"document_id": document_id} if document_id else {}),
         )
         if not report["rows"]:
             raise HTTPException(404, "История цены не найдена или недоступна.")
@@ -574,14 +747,38 @@ def create_portal(
         linked: bool = False,
         analysis_department_id: UUID | None = None,
         all_departments: bool = False,
+        kind: Literal["all", "unlinked", "linked", "receipts"] = "all",
     ):
         return repo.purchase_impact(
-            scope, (product_id, store_id, unit_id, linked), analysis_department_id, all_departments
+            scope,
+            (product_id, store_id, unit_id, linked),
+            analysis_department_id,
+            all_departments,
+            **({"kind": kind} if kind != "all" else {}),
         )
+
+    def assistant_services(request):
+        service = getattr(request.app.state, "documents", None)
+        return dict(
+            live_sales=live_sales, indicators=indicators, shifts=shift_now,
+            stock_reader=stock_client(settings),
+            documents=service if web.documents_enabled and hasattr(service, "database") else None,
+        )
+
+    @app.get("/api/assistant/briefing")
+    async def assistant_briefing(scope: Access, request: Request):
+        if os.getenv("RESTCONTROL_RUNTIME_MODE") == "tenant":
+            raise HTTPException(404, "Раздел недоступен.")
+        data = DataTools(
+            repo, scope, AssistantContext(mode="analytics"), **assistant_services(request)
+        )
+        result = await run_in_threadpool(daily_briefing, data)
+        await data.fresh_scope()
+        return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 
     @app.get("/api/assistant/status")
     def assistant_status(scope: Access):
-        config = assistant_settings or AssistantSettings()
+        config = assistant_settings or current_settings(repo, web)
         return {
             "configured": config.configured,
             "provider": config.provider,
@@ -605,8 +802,9 @@ def create_portal(
             chats,
             scope,
             payload,
-            assistant_settings or AssistantSettings(),
+            assistant_settings or await run_in_threadpool(current_settings, repo, web),
             transport=assistant_transport,
+            **assistant_services(request),
         )
 
     @app.post("/api/discount-details")
@@ -680,11 +878,24 @@ def create_portal(
         product_id: UUID | None = None,
         sort: Literal["amount", "sum"] = "sum",
         direction: Literal["asc", "desc"] = "desc",
+        view: Literal["folders"] | None = None,
+        folder: str | None = None,
     ):
         if bool(start) != bool(end):
             raise HTTPException(422, "Укажите обе даты.")
         if start:
             check_period(start, end)
+        if view is not None or folder is not None:
+            if resource != "charts" or (view and folder is not None):
+                raise HTTPException(422, "Фильтр папок доступен только для технологических карт.")
+            if folder is not None and folder != "ungrouped":
+                try:
+                    folder = UUID(folder)
+                except ValueError as exc:
+                    raise HTTPException(422, "Неверная папка технологических карт.") from exc
+            return repo.resources(
+                scope, resource, start, end, q, offset, status=status, view=view, folder=folder
+            )
         if resource == "balances":
             return repo.balances(scope, q, offset, store_id, product_id, sort, direction)
         if resource == "events":
@@ -738,8 +949,8 @@ def create_portal(
         return repo.manual_sync(scope, job, body.request_id)
 
     @app.get("/api/status")
-    def status(scope: Access):
-        return repo.status(scope)
+    def status(scope: Access, view: Literal["full", "schedule"] = "full"):
+        return repo.status(scope, schedule_only=view == "schedule")
 
     @app.get("/{path:path}", include_in_schema=False)
     def frontend(path: str):

@@ -8,7 +8,8 @@ from uuid import UUID
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.web.coverage import ZONE
+from app.web.coverage import ZONE, financial_scope_gaps, partial_days
+from app.web.permissions import require_section
 from app.web.repository import serial
 from app.web.warehouse_analytics import require_department_report
 
@@ -46,7 +47,7 @@ def compute_progress(
     month_start: date,
     today: date,
     loaded_days: int,
-    actual_revenue: Decimal,
+    actual_revenue: Decimal | None,
     actual_cost: Decimal | None,
     actual_checks: Decimal | None,
     revenue_target: Decimal | None,
@@ -66,17 +67,15 @@ def compute_progress(
         ctx.prec = 28
         revenue_pct = (
             (actual_revenue / revenue_target) * Decimal(100)
-            if revenue_target and revenue_target > 0
+            if actual_revenue is not None and revenue_target and revenue_target > 0
             else None
         )
-        pace_days = loaded_days if loaded_days > 0 else elapsed_days
-        forecast_revenue = (
-            (actual_revenue / Decimal(pace_days)) * Decimal(days_in_month)
-            if pace_days > 0 and today <= month_end
-            else actual_revenue
-            if today > month_end
-            else None
-        )
+        forecast_revenue = None
+        if actual_revenue is not None and loaded_days > 0:
+            if month_start <= today <= month_end and loaded_days >= elapsed_days - 1:
+                forecast_revenue = actual_revenue * days_in_month / loaded_days
+            elif today > month_end and loaded_days == days_in_month:
+                forecast_revenue = actual_revenue
         forecast_pct = (
             (forecast_revenue / revenue_target) * Decimal(100)
             if forecast_revenue is not None and revenue_target and revenue_target > 0
@@ -84,12 +83,12 @@ def compute_progress(
         )
         actual_food_cost_pct = (
             (actual_cost / actual_revenue) * Decimal(100)
-            if actual_cost is not None and actual_revenue > 0
+            if actual_cost is not None and actual_revenue and actual_revenue > 0
             else None
         )
         actual_avg_check = (
             actual_revenue / actual_checks
-            if actual_checks is not None and actual_checks > 0
+            if actual_revenue is not None and actual_checks and actual_checks > 0
             else None
         )
         return {
@@ -124,7 +123,7 @@ def read_plans(repo, scope, month_str: str | None) -> dict:
             (month_start, scope.ids),
         ).fetchall()
         actual_rows = db.execute(
-            "SELECT x.department_id, COUNT(DISTINCT d.business_date) AS loaded_days, "
+            "SELECT x.department_id, d.business_date, "
             "COALESCE(SUM(x.revenue), 0) AS revenue, "
             "CASE WHEN COUNT(x.cost)=COUNT(*) THEN SUM(x.cost) END AS cost, "
             "CASE WHEN COUNT(x.checks)=COUNT(*) THEN SUM(x.checks) END AS checks "
@@ -134,95 +133,75 @@ def read_plans(repo, scope, month_str: str | None) -> dict:
             "JOIN chaika.sales_report_rows x ON x.report_id=r.id "
             "WHERE d.source_id='primary' AND d.business_date BETWEEN %s AND %s "
             "AND r.kind='daily' AND x.department_id=ANY(%s::uuid[]) "
-            "GROUP BY x.department_id",
+            "GROUP BY x.department_id,d.business_date",
             (month_start, month_end, scope.ids),
         ).fetchall()
-        total_loaded_days = db.execute(
-            "SELECT COUNT(DISTINCT d.business_date) AS n "
+        reports = db.execute(
+            "SELECT d.business_date,r.observed_at,s.checks "
             "FROM chaika.sales_report_days d "
             "JOIN chaika.sales_report_sets s ON s.id=d.current_set_id "
             "JOIN chaika.sales_reports r ON r.set_id=s.id "
             "WHERE d.source_id='primary' AND d.business_date BETWEEN %s AND %s "
             "AND r.kind='daily'",
             (month_start, month_end),
-        ).fetchone()["n"]
+        ).fetchall()
 
-    plans_by_dept = {r["department_id"]: r for r in plan_rows}
-    actual_by_dept = {r["department_id"]: r for r in actual_rows}
-    items = []
-    tot_rev = Decimal(0)
-    tot_cost = Decimal(0)
-    has_cost = True
-    tot_checks = Decimal(0)
-    has_checks = True
-    tot_target = Decimal(0)
-    has_any_target = False
-    fc_targets: list[Decimal] = []
-    check_targets: list[Decimal] = []
+    plans = {r["department_id"]: r for r in plan_rows}
+    planned = [key for key, plan in plans.items() if plan["revenue_target"] is not None]
+    rows = {key: {} for key in scope.ids}
+    for row in actual_rows:
+        rows[row["department_id"]][row["business_date"]] = row
 
-    for dept_id in scope.ids:
-        plan = plans_by_dept.get(dept_id)
-        actual = actual_by_dept.get(dept_id)
-        rev = actual["revenue"] if actual else Decimal(0)
-        cost = actual["cost"] if actual else Decimal(0)
-        checks = actual["checks"] if actual else Decimal(0)
-        dept_days = actual["loaded_days"] if actual else 0
-        tot_rev += rev
-        if cost is None:
-            has_cost = False
-        else:
-            tot_cost += cost
-        if checks is None:
-            has_checks = False
-        else:
-            tot_checks += checks
-        rev_target = plan["revenue_target"] if plan else None
-        fc_target = plan["food_cost_pct_target"] if plan else None
-        chk_target = plan["avg_check_target"] if plan else None
-        if rev_target is not None:
-            tot_target += rev_target
-            has_any_target = True
-        if fc_target is not None:
-            fc_targets.append(fc_target)
-        if chk_target is not None:
-            check_targets.append(chk_target)
-        items.append(
-            {
-                "department_id": dept_id,
-                "department": names.get(dept_id, str(dept_id)),
-                "updated_at": plan["updated_at"] if plan else None,
-                **compute_progress(
-                    month_start,
-                    today,
-                    dept_days,
-                    rev,
-                    cost,
-                    checks,
-                    rev_target,
-                    fc_target,
-                    chk_target,
-                ),
-            }
+    def progress(ids):
+        # Only combine comparable days. An absent row means zero only with
+        # evidence from iiko that this specific restaurant was covered.
+        selected = [row for key in ids for row in rows[key].values()]
+        days = {r["business_date"] for r in reports} if ids else set()
+        days.difference_update(financial_scope_gaps(reports, selected, ids))
+        days.difference_update(row["date"] for row in partial_days(reports, ids))
+        complete = [row for row in selected if row["business_date"] in days]
+
+        def amount(field):
+            if not days or any(row[field] is None for row in complete):
+                return None
+            return sum((row[field] for row in complete), Decimal(0))
+
+        def target(field):
+            values = [plans.get(key, {}).get(field) for key in ids]
+            present = [v for v in values if v is not None]
+            if not present:
+                return None
+            if field == "revenue_target":
+                return sum(present, Decimal(0))
+            return sum(present, Decimal(0)) / len(present)
+
+        return compute_progress(
+            month_start,
+            today,
+            len(days),
+            amount("revenue"),
+            amount("cost"),
+            amount("checks"),
+            target("revenue_target"),
+            target("food_cost_pct_target"),
+            target("avg_check_target"),
         )
 
+    items = [
+        {
+            "department_id": key,
+            "department": names.get(key, str(key)),
+            "updated_at": plans.get(key, {}).get("updated_at"),
+            **progress([key]),
+        }
+        for key in scope.ids
+    ]
     items.sort(key=lambda item: item["department"])
-    avg_fc_target = (
-        sum(fc_targets, Decimal(0)) / Decimal(len(fc_targets)) if fc_targets else None
-    )
-    avg_chk_target = (
-        sum(check_targets, Decimal(0)) / Decimal(len(check_targets)) if check_targets else None
-    )
-    totals = compute_progress(
-        month_start,
-        today,
-        total_loaded_days,
-        tot_rev,
-        tot_cost if has_cost else None,
-        tot_checks if has_checks else None,
-        tot_target if has_any_target else None,
-        avg_fc_target,
-        avg_chk_target,
-    )
+    totals = {
+        **progress(planned or scope.ids),
+        "planned_departments": len(planned),
+        "department_count": len(scope.ids),
+    }
     return serial(
         {
             "month": month_start.strftime("%Y-%m"),
@@ -235,6 +214,9 @@ def read_plans(repo, scope, month_str: str | None) -> dict:
 def save_plan(administration, actor: UUID, payload: MonthlyPlanWrite) -> dict:
     month_start = parse_month(payload.month)
     with administration.write(actor) as db:
+        scope = administration.repo._read_scope(db, actor, payload.department_id)
+        require_department_report(scope)
+        require_section(scope.user, "overview")
         venue = db.execute(
             "SELECT 1 FROM chaika.corporate_nodes WHERE source_id='primary' AND id=%s "
             "AND type IN ('DEPARTMENT', 'CENTRALSTORE', 'MANUFACTURE')",

@@ -20,7 +20,7 @@ from fastapi import HTTPException
 from app.import_sales_review import METRICS
 from app.sync_sales_history import approved_templates, error_code
 from app.web.indicators import collect_reports
-from app.web.overview import build_overview, dates
+from app.web.overview import build_overview, comparison_bounds, dates
 from app.web.sync_policy import SyncPolicy
 from app.web.warehouse_analytics import warehouse_ids
 
@@ -213,9 +213,31 @@ class WarehouseSales:
             )
         return capture["coverage"], rows
 
-    def overview(self, scope, start, end, grain):
-        previous_start = start - timedelta(days=(end - start).days + 1)
-        capture = self.get(scope, previous_start, end, ("daily", "dishes"))
+    def overview(self, scope, start, end, grain, *, trend_only=False, compare="previous"):
+        previous_start, previous_end = comparison_bounds(start, end, compare)
+        kinds = ("daily",) if trend_only else ("daily", "dishes")
+        if compare == "yoy":
+            # Use two scoped captures; avoid reading the entire year in between.
+            previous = self.get(scope, previous_start, previous_end, kinds)
+            current = self.get(scope, start, end, kinds)
+            capture = {
+                "coverage": previous["coverage"] + current["coverage"],
+                "rows": {k: previous["rows"][k] + current["rows"][k] for k in kinds},
+            }
+        else:
+            capture = self.get(scope, previous_start, end, kinds)
+        if trend_only:
+            return build_overview(
+                scope,
+                start,
+                end,
+                grain,
+                capture["coverage"],
+                capture["rows"]["daily"],
+                (),
+                trend_only=True,
+                compare=compare,
+            )
         grouped = {}
         with localcontext() as ctx:
             ctx.prec = 70
@@ -251,6 +273,7 @@ class WarehouseSales:
             capture["coverage"],
             capture["rows"]["daily"],
             list(grouped.values()),
+            compare=compare,
         )
 
     def discount_details(self, scope, query):

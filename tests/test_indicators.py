@@ -357,4 +357,26 @@ def test_routes_enforce_auth_scope_origin_and_never_query_stored_kpis():
         r = client.post("/api/indicators/metric/revenue", json=body, headers=headers)
         assert r.status_code == 200 and r.json()["source"] == "iiko_api"
         assert r.json()["current"]["value"] == "900"
+
+        # Old tabs request one metric. The new page reads both periods in one request.
+        period = {
+            "start": str(DAY),
+            "end": str(DAY),
+            "previous_start": "2026-09-12",
+            "previous_end": "2026-09-12",
+            "filters": {},
+            "include_archived": False,
+        }
+        denied = client.post(
+            f"/api/indicators/query?department_id={OTHER}", json=period, headers=headers
+        )
+        assert denied.status_code == 403
+        batch = client.post("/api/indicators/query", json=period, headers=headers)
+        assert batch.status_code == 200 and batch.json()["status"] == "ready"
+        for key in ("current", "previous"):
+            totals = batch.json()[key]["totals"]
+            assert totals["revenue"] == r.json()[key]["value"]
+            assert totals["checks"] is None
+        assert batch.json()["current"]["totals"]["gross_profit"] == "600"
+        assert batch.json()["previous"]["totals"]["gross_profit"] == "200"
         assert seen == [[str(DEPARTMENT)]]

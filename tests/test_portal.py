@@ -1,5 +1,6 @@
 """Website security contracts, without real accounts or upstream iiko requests."""
 
+from contextlib import contextmanager
 from datetime import datetime
 from uuid import UUID
 
@@ -12,7 +13,7 @@ from app.core.config import Settings
 from app.portal import create_portal
 from app.web.auth import ACCESS_COOKIE
 from app.web.coverage import ZONE
-from app.web.permissions import SECTIONS
+from app.web.permissions import FINANCE_SECTIONS, SECTIONS
 from app.web.repository import Scope, has_store_scope
 from app.web.settings import WebSettings
 
@@ -36,6 +37,11 @@ class FakeRepository:
     def complete_password_change(self, user_id):
         assert user_id == USER
         self.password_change_required = False
+
+    @contextmanager
+    def changing_password(self, user_id, **kwargs):
+        yield
+        self.complete_password_change(user_id)
 
     def portal_scope(self, user_id):
         return self.scope(user_id)
@@ -70,8 +76,12 @@ class FakeRepository:
     def sales(self, scope, kind, start, end):
         return {}
 
-    def overview(self, scope, start, end, granularity):
-        return {"ids": [str(i) for i in scope.ids], "granularity": granularity}
+    def overview(self, scope, start, end, granularity, *, live_bundle=None, trend_only=False):
+        return {
+            "ids": [str(i) for i in scope.ids],
+            "granularity": granularity,
+            "trend_only": trend_only,
+        }
 
     def purchase_prices(
         self,
@@ -81,17 +91,24 @@ class FakeRepository:
         selection=None,
         *,
         recent_only=True,
+        recent_period=None,
         include_impact=False,
+        top_increases=False,
+        document_id=None,
     ):
         if selection:
             assert recent_only is False
+            if kind == "warehouse" and document_id is not None:
+                return {"rows": [{"store_id": str(selection[1]), "document_id": str(document_id)}]}
             return {"rows": []}
         return {
             "ids": [str(i) for i in scope.ids],
             "kind": kind,
             "exclude_household": exclude_household,
             "recent_only": recent_only,
+            "recent_period": recent_period,
             "include_impact": include_impact,
+            "top_increases": top_increases,
         }
 
     def purchase_impact(self, scope, selection, analysis_department_id=None, all_departments=False):
@@ -173,16 +190,23 @@ def test_latest_purchase_prices_require_scope_but_no_period(client):
         "kind": "unlinked",
         "exclude_household": True,
         "recent_only": True,
+        "recent_period": None,
         "include_impact": False,
+        "top_increases": False,
     }
     assert client.get(url + "?exclude_household=false").json()["exclude_household"] is False
     assert client.get(url + "?exclude_household=invalid").status_code == 422
     assert client.get(url + "?recent_only=false").json()["recent_only"] is False
     assert client.get(url + "?recent_only=invalid").status_code == 422
+    assert client.get(url + "?recent_period=month").json()["recent_period"] == "month"
+    assert client.get(url + "?recent_period=invalid").status_code == 422
     assert client.get(url + "?department_id=" + str(OTHER)).status_code == 403
     assert client.get(url + "?kind=arbitrary").status_code == 422
     assert client.get(url + "?include_impact=true").json()["include_impact"] is True
     assert client.get(url + "?include_impact=invalid").status_code == 422
+    assert client.get(url + "?view=top_increases").json()["top_increases"] is True
+    assert client.get(url + "?view=invalid").status_code == 422
+    assert client.get(f"{url}?view=top_increases&department_id={OTHER}").status_code == 403
     # A previous global date selection cannot narrow the latest product list.
     assert client.get(url + "?start=2026-08-01&end=2026-09-10").json() == client.get(url).json()
 
@@ -213,6 +237,22 @@ def test_purchase_impact_requires_auth_and_preserves_selected_price_scope(client
     assert client.get(url).status_code == 403
 
 
+def test_warehouse_prices_and_invoice_history_validate_warehouse_and_scope(client):
+    login(client)
+    url = "/api/purchase-prices"
+    response = client.get(url + "?kind=warehouse&view=top_increases")
+    assert response.json()["kind"] == "warehouse" and response.json()["top_increases"]
+    history = f"{url}/history?product_id={USER}&unit_id={USER}&document_id={USER}"
+    assert client.get(history + "&kind=warehouse").status_code == 422
+    history += f"&store_id={DEPARTMENT}"
+    assert client.get(history + "&kind=receipts").status_code == 422
+    assert client.get(history + "&kind=warehouse&linked=true").status_code == 422
+    assert client.get(history + f"&kind=warehouse&department_id={OTHER}").status_code == 403
+    assert client.get(history + "&kind=warehouse").json() == {
+        "document_id": str(USER), "store_id": str(DEPARTMENT)
+    }
+
+
 def test_price_history_validates_scope_and_does_not_leak_unknown_products(client):
     url = f"/api/purchase-prices/history?product_id={USER}&store_id={DEPARTMENT}&unit_id={USER}"
     assert client.get(url).status_code == 401
@@ -233,15 +273,21 @@ def test_login_uses_database_role_and_safe_cookies(client):
     assert client.get("/api/me").json() == {
         "role": "manager",
         "modules": ["iiko", "deposits"],
-        "sections": list(SECTIONS),
+        "sections": [section for section in SECTIONS if section not in FINANCE_SECTIONS],
         "can_manage": False,
         "low_markup_reports_enabled": False,
+        "purchase_digest_enabled": False,
+        "anomaly_alerts_enabled": False,
+        "warehouse_purchases_enabled": True,
+        "profit_loss_access": None,
         "documents_enabled": False,
         "live_sales_enabled": False,
+        "kitchen_heatmap_enabled": False,
+        "shift_now_enabled": False,
         "today": datetime.now(ZONE).date().isoformat(),
         "warehouse_scope": {"mode": "all", "warehouse_ids": [str(UUID(int=4))]},
         "warehouse_capabilities": {
-            "supported_sections": list(SECTIONS),
+            "supported_sections": [s for s in SECTIONS if s not in FINANCE_SECTIONS],
             "unsupported_sections": [],
         },
     }
@@ -301,10 +347,10 @@ def split_domain_client():
         yield client
 
 
-@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("method", ["GET", "POST", "PATCH"])
 def test_dashboard_preflight_allows_credentialed_api_calls(split_domain_client, method):
     response = split_domain_client.options(
-        "/api/auth/login",
+        "/api/profit-loss/expenses/test" if method == "PATCH" else "/api/auth/login",
         headers={
             "Origin": "https://dashboard.chaika.team",
             "Access-Control-Request-Method": method,
@@ -335,15 +381,21 @@ def test_dashboard_login_refresh_and_logout_across_domains(split_domain_client):
     assert client.get("/api/me", headers=headers).json() == {
         "role": "manager",
         "modules": ["iiko", "deposits"],
-        "sections": list(SECTIONS),
+        "sections": [section for section in SECTIONS if section not in FINANCE_SECTIONS],
         "can_manage": False,
         "low_markup_reports_enabled": False,
+        "purchase_digest_enabled": False,
+        "anomaly_alerts_enabled": False,
+        "warehouse_purchases_enabled": True,
+        "profit_loss_access": None,
         "documents_enabled": False,
         "live_sales_enabled": False,
+        "kitchen_heatmap_enabled": False,
+        "shift_now_enabled": False,
         "today": datetime.now(ZONE).date().isoformat(),
         "warehouse_scope": {"mode": "all", "warehouse_ids": [str(UUID(int=4))]},
         "warehouse_capabilities": {
-            "supported_sections": list(SECTIONS),
+            "supported_sections": [s for s in SECTIONS if s not in FINANCE_SECTIONS],
             "unsupported_sections": [],
         },
     }
@@ -429,7 +481,15 @@ def test_overview_is_scoped_and_validates_period_and_granularity(client):
     assert client.get(query + "&granularity=week").json() == {
         "ids": [str(DEPARTMENT)],
         "granularity": "week",
+        "trend_only": False,
     }
+    assert client.get(query + "&view=trend&granularity=month").json() == {
+        "ids": [str(DEPARTMENT)],
+        "granularity": "month",
+        "trend_only": True,
+    }
+    assert client.get(query + f"&view=trend&department_id={OTHER}").status_code == 403
+    assert client.get(query + "&view=invalid").status_code == 422
     assert client.get(query + "&granularity=year").status_code == 422
     for start, end in [
         ("2026-09-10", "2026-09-01"),
@@ -615,7 +675,7 @@ def test_stock_suggestions_and_selection_use_authenticated_scope(client):
 
 def test_unhandled_error_retains_exact_cors_security_and_request_id():
     class BrokenRepository(FakeRepository):
-        def overview(self, *args):
+        def overview(self, *args, **kwargs):
             raise ValueError("secret internal failure")
 
     origin = "https://dashboard.chaika.team"

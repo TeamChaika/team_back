@@ -22,6 +22,7 @@ from app.sync_references import (
     configured_sources,
     reference_lock,
     register_sources,
+    scheduled_lock_wait_enabled,
 )
 from app.sync_scope import active_sources, load_scope, skipped
 
@@ -121,6 +122,20 @@ def run_history(
                 item["status"] = "succeeded"
         checkpoint(report)
 
+    def finish():
+        for item in report["sources"]:
+            if item["status"] not in {"succeeded", "failed", "skipped"}:
+                item["status"] = "interrupted"
+        report["status"] = (
+            "succeeded"
+            if all(s["status"] in {"succeeded", "skipped"} for s in report["sources"])
+            else "interrupted"
+            if stop.is_set()
+            else "failed"
+        )
+        save()
+        return report
+
     save()
     for day in days:
         for item in report["sources"]:
@@ -154,6 +169,15 @@ def run_history(
                 except Exception as error:
                     code = str(error) if isinstance(error, SyncError) else type(error).__name__
                     item["error_code"] = code
+                    if scheduled_lock_wait_enabled() and code in {
+                        "sync_already_running",
+                        "scheduled_sync_interrupted",
+                    }:
+                        # One global lock protects all RMS. Preserve the checkpoint
+                        # and tell the scheduler why this pass could not continue.
+                        item["status"] = "interrupted" if stop.is_set() else "failed"
+                        finish()
+                        raise
                     save()
                     if code in RETRYABLE and attempt < 2 and not stop.wait(5 * (attempt + 1)):
                         continue
@@ -162,18 +186,7 @@ def run_history(
             save()
         if stop.is_set():
             break
-    for item in report["sources"]:
-        if item["status"] not in {"succeeded", "failed", "skipped"}:
-            item["status"] = "interrupted"
-    report["status"] = (
-        "succeeded"
-        if all(s["status"] in {"succeeded", "skipped"} for s in report["sources"])
-        else "interrupted"
-        if stop.is_set()
-        else "failed"
-    )
-    save()
-    return report
+    return finish()
 
 
 def synchronize_history(

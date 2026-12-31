@@ -1,7 +1,7 @@
 """Explicit, parameterized read queries with a shared scope for lists and details."""
 
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import Decimal, localcontext
@@ -10,17 +10,20 @@ from time import monotonic
 from uuid import UUID
 
 from fastapi import HTTPException
+from psycopg.errors import LockNotAvailable
 from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
 
 from app.core.config import Settings
+from app.core.postgres_pool import RecoveringConnectionPool
 from app.sync_indicator_filters import read_filters
 from app.web.balances import product_suggestions, read_balances
-from app.web.coverage import partial_days
+from app.web.coverage import financial_scope_gaps, partial_days
+from app.web.employee_passwords import BUSY, STARTED, check_temporary_password, latest_reset
 from app.web.menu_engineering import read_menu_engineering
 from app.web.overview import read_overview
 from app.web.permissions import (
     ANALYTICS_SECTIONS,
+    FINANCE_SECTIONS,
     IIKO_SECTIONS,
     require_warehouse_section,
     sections_for,
@@ -30,8 +33,55 @@ from app.web.purchase_impact_prepared import add_prepared_impacts
 from app.web.purchase_prices import read_purchase_prices
 
 
+def receipt_preparation_pending():
+    return HTTPException(
+        503,
+        "Обновляем закупочные цены. Повторите через несколько секунд.",
+        headers={"Retry-After": "15"},
+    )
+
+
 def serial(value):
     return json.loads(json.dumps(value, default=str, ensure_ascii=False))
+
+
+def chart_group_parents(groups):
+    """Normalize orphan links and break cycles at their smallest UUID."""
+    parents = {row["id"]: row["parent_id"] for row in groups}
+    parents = {key: parent if parent in parents else None for key, parent in parents.items()}
+    done = set()
+    for start in parents:
+        path, positions = [], {}
+        node = start
+        while node is not None and node not in positions and node not in done:
+            positions[node] = len(path)
+            path.append(node)
+            node = parents[node]
+        if node in positions:
+            cycle = path[positions[node] :]
+            parents[min(cycle, key=str)] = None
+        done.update(path)
+    return parents
+
+
+def chart_group_descendants(parents, root):
+    children = {}
+    for node, parent in parents.items():
+        children.setdefault(parent, []).append(node)
+    result, pending = [], [root]
+    while pending:
+        node = pending.pop()
+        result.append(node)
+        pending.extend(children.get(node, ()))
+    return result
+
+
+class NoRestaurants(HTTPException):
+    """Distinguish missing analytics grants from an inactive or invalid account."""
+
+    def __init__(self, user):
+        super().__init__(403, "Нет доступа к выбранному ресторану.")
+        self.identity = {key: user[key] for key in ("id", "display_name", "role") if key in user}
 
 
 @dataclass(frozen=True)
@@ -115,8 +165,34 @@ class Repository:
     def analytics_scope(self, scope, include_archived=False):
         from app.web.sync_policy import analytics_department_ids
 
-        ids = analytics_department_ids(scope, self.sync_policy(), include_archived)
-        return replace(scope, selected=tuple(UUID(value) for value in ids))
+        ids = tuple(
+            UUID(value)
+            for value in analytics_department_ids(scope, self.sync_policy(), include_archived)
+        )
+        if scope.warehouse_restricted and len(ids) != len(scope.ids):
+            return self.scope(scope.user["id"], ids)
+        return replace(scope, selected=ids)
+
+    def implicit_report_scope(self, scope, *, sync_only, include_archived):
+        if scope.selection_ids:
+            raise HTTPException(422, "Выберите заведения вручную или по настройкам синхронизации.")
+        policy = self.sync_policy()
+        ids = tuple(
+            venue
+            for venue in scope.ids
+            if (not sync_only or policy.permits([venue]))
+            and (include_archived or str(venue) not in policy.archived_departments)
+        )
+        if not ids:
+            if sync_only:
+                raise HTTPException(423, "Нет доступных заведений с включённой синхронизацией.")
+            raise HTTPException(
+                403, "Нет действующих доступных заведений. Включите «Показать архивные»."
+            )
+        if len(ids) == len(scope.ids):
+            return replace(scope, selected=ids)
+        # Rebuild store and RMS grants for exactly the selected departments.
+        return self.scope(scope.user["id"], ids)
 
     def indicator_filters(self, scope):
         with self.connection(repeatable=True) as db:
@@ -129,7 +205,7 @@ class Repository:
         from app.web.warehouse_sales import WarehouseSales
 
         self.warehouse_sales = WarehouseSales(settings, policy_reader=self.sync_policy)
-        self._pool = ConnectionPool(
+        self._pool = RecoveringConnectionPool(
             settings.database_url.get_secret_value(),
             kwargs={
                 "row_factory": dict_row,
@@ -142,7 +218,6 @@ class Repository:
             max_size=settings.web_db_pool_max_size,
             max_waiting=20,
             timeout=10,
-            check=ConnectionPool.check_connection,
             open=False,
             name="chaika-web",
         )
@@ -203,98 +278,112 @@ class Repository:
             self._topology_cache = (monotonic() + ttl, nodes, stores, rms)
 
     def scope(self, user_id: UUID, selected: UUID | tuple[UUID, ...] | None = None) -> Scope:
+        with self.connection() as db:
+            return self._read_scope(db, user_id, selected)
+
+    @staticmethod
+    def _active_profile(db, user_id):
+        return db.execute(
+            "SELECT id,display_name,role,sections,is_portal_admin,all_departments,"
+            "password_change_required,warehouse_scope_mode FROM "
+            "chaika.web_users WHERE id=%s AND active",
+            (user_id,),
+        )
+
+    def _read_scope(self, db, user_id, selected=None, *, user=None) -> Scope:
         selection = tuple(
             sorted(set((selected,) if isinstance(selected, UUID) else selected or ()), key=str)
         )
-        cached_topology = self._cached_topology()
-        with self.connection() as db:
-            # Queue independent reads before fetching: one network round trip, fresh permissions.
-            users = db.execute(
-                "SELECT id,display_name,role,sections,is_portal_admin,all_departments,"
-                "password_change_required,warehouse_scope_mode FROM "
-                "chaika.web_users WHERE id=%s AND active",
-                (user_id,),
-            )
-            grants = db.execute(
-                "SELECT department_id FROM chaika.web_department_access WHERE user_id=%s "
-                "AND source_id='primary'",
-                (user_id,),
-            )
-            if cached_topology is None:
-                node_rows = db.execute(
-                    "SELECT id,parent_id,name,code,type FROM chaika.corporate_nodes WHERE "
-                    "source_id='primary'"
-                )
-                store_rows = db.execute(
-                    "SELECT id,parent_id,name FROM chaika.stores WHERE source_id='primary'"
-                )
-                rms_rows = db.execute(
-                    "SELECT source_id,department_id FROM chaika.rms_bindings WHERE "
-                    "state='matched' AND chain_source_id='primary'"
-                )
+        # A store can move between departments. Never use a cached parent to
+        # decide whether a restricted account can access it.
+        users = self._active_profile(db, user_id) if user is None else None
+        cached = self._cached_topology()
+        if cached is not None and users is not None:
             user = users.fetchone()
-            if not user:
-                raise HTTPException(403, "Доступ к Chaika Team не назначен или отключён.")
-            if user.get("password_change_required"):
-                return Scope(user, (), None, (), ())
-            if not IIKO_SECTIONS.intersection(sections_for(user)):
-                raise HTTPException(403, "Этой учётной записи доступны только депозиты.")
-            if cached_topology is None:
-                nodes = node_rows.fetchall()
-                stores = store_rows.fetchall()
-                rms = rms_rows.fetchall()
-                self._store_topology(nodes, stores, rms)
-            else:
-                nodes, stores, rms = cached_topology
-            parents = {n["id"]: n["parent_id"] for n in nodes + stores}
-            department_grants = {r["department_id"] for r in grants.fetchall()}
-            all_departments = user.get("all_departments", user["role"] == "owner")
-            department_nodes = {
-                n["id"] for n in nodes if n["type"] in {"DEPARTMENT", "CENTRALSTORE", "MANUFACTURE"}
+            users = None
+        if cached is not None and not (
+            user and user.get("all_departments", user["role"] == "owner")
+            and user.get("warehouse_scope_mode", "all") != "selected"
+        ):
+            cached = None
+        node_rows = db.execute(
+            "SELECT id,parent_id,name,code,type,present_in_latest FROM chaika.corporate_nodes "
+            "WHERE source_id='primary'"
+        ) if cached is None else None
+        grants = db.execute(
+            "SELECT department_id FROM chaika.web_department_access WHERE user_id=%s "
+            "AND source_id='primary'",
+            (user_id,),
+        )
+        store_rows = db.execute(
+            "SELECT id,parent_id,name FROM chaika.stores WHERE source_id='primary'"
+        ) if cached is None else None
+        rms_rows = db.execute(
+            "SELECT source_id,department_id FROM chaika.rms_bindings WHERE "
+            "state='matched' AND chain_source_id='primary'"
+        ) if cached is None else None
+        if users is not None:
+            user = users.fetchone()
+        if not user:
+            raise HTTPException(403, "Доступ к Chaika Team не назначен или отключён.")
+        if user.get("password_change_required"):
+            return Scope(user, (), None, (), ())
+        if not IIKO_SECTIONS.intersection(sections_for(user)):
+            raise HTTPException(403, "Этой учётной записи доступны только депозиты.")
+        if cached is None:
+            nodes, stores, rms = node_rows.fetchall(), store_rows.fetchall(), rms_rows.fetchall()
+            self._store_topology(nodes, stores, rms)
+        else:
+            nodes, stores, rms = cached
+        parents = {n["id"]: n["parent_id"] for n in nodes + stores}
+        department_grants = {r["department_id"] for r in grants.fetchall()}
+        all_departments = user.get("all_departments", user["role"] == "owner")
+        department_nodes = {
+            n["id"] for n in nodes if n["type"] in {"DEPARTMENT", "CENTRALSTORE", "MANUFACTURE"}
+        }
+        allowed = department_nodes if all_departments else department_grants
+        restricted = user.get("warehouse_scope_mode", "all") == "selected"
+        warehouse_ids = set()
+        if restricted:
+            warehouse_ids = {
+                r["store_id"]
+                for r in db.execute(
+                    "SELECT store_id FROM chaika.web_warehouse_access WHERE user_id=%s "
+                    "AND source_id='primary'",
+                    (user_id,),
+                ).fetchall()
             }
-            allowed = department_nodes if all_departments else department_grants
-            restricted = user.get("warehouse_scope_mode", "all") == "selected"
-            warehouse_ids = set()
-            if restricted:
-                warehouse_ids = {
-                    r["store_id"]
-                    for r in db.execute(
-                        "SELECT store_id FROM chaika.web_warehouse_access WHERE user_id=%s "
-                        "AND source_id='primary'",
-                        (user_id,),
-                    ).fetchall()
-                }
-                # Warehouse grants provide parent names for navigation only. Existing
-                # explicit department grants remain an upper bound when present.
-                containing = {
-                    department
-                    for department in department_nodes
-                    if any(has_store_scope(store, parents, {department}) for store in warehouse_ids)
-                }
-                allowed = (
-                    containing & allowed if (all_departments or department_grants) else containing
-                )
-                user["warehouse_ids"] = sorted(warehouse_ids, key=str)
-            if (not allowed and not restricted) or not set(selection).issubset(allowed):
-                raise HTTPException(403, "Нет доступа к выбранному ресторану.")
-            departments = tuple(
-                sorted((n for n in nodes if n["id"] in allowed), key=lambda n: n["name"] or "")
-            )
-            visible = set(selection) if selection else allowed
-            store_ids = tuple(
-                s["id"]
-                for s in stores
-                if has_store_scope(s["id"], parents, visible)
-                and (not restricted or s["id"] in warehouse_ids)
-            )
-            rms_ids = tuple(r["source_id"] for r in rms if r["department_id"] in visible)
-            return Scope(
-                user,
-                departments,
-                selection[0] if len(selection) == 1 else selection or None,
-                store_ids,
-                rms_ids,
-            )
+            # Warehouse grants provide parent names for navigation only. Existing
+            # explicit department grants remain an upper bound when present.
+            containing = {
+                department
+                for department in department_nodes
+                if any(has_store_scope(store, parents, {department}) for store in warehouse_ids)
+            }
+            allowed = containing & allowed if (all_departments or department_grants) else containing
+            user["warehouse_ids"] = sorted(warehouse_ids, key=str)
+        if not allowed and not restricted and not selection:
+            raise NoRestaurants(user)
+        if not set(selection).issubset(allowed):
+            raise HTTPException(403, "Нет доступа к выбранному ресторану.")
+        departments = tuple(
+            sorted((n for n in nodes if n["id"] in allowed), key=lambda n: n["name"] or "")
+        )
+        visible = set(selection) if selection else allowed
+        store_ids = tuple(
+            s["id"]
+            for s in stores
+            if has_store_scope(s["id"], parents, visible)
+            and (not restricted or s["id"] in warehouse_ids)
+        )
+        rms_ids = tuple(r["source_id"] for r in rms if r["department_id"] in visible)
+        return Scope(
+            user,
+            departments,
+            selection[0] if len(selection) == 1 else selection or None,
+            store_ids,
+            rms_ids,
+        )
 
     def resolve_login_email(self, candidates: tuple[str, ...]) -> str:
         # Never merge accounts or choose one silently when phone aliases collide.
@@ -323,45 +412,64 @@ class Repository:
     def portal_scope(self, user_id: UUID) -> Scope:
         """Document store permissions are independent of restaurant analytics."""
         with self.connection() as db:
-            user = db.execute(
-                "SELECT id,display_name,role,sections,is_portal_admin,all_departments,"
-                "password_change_required,warehouse_scope_mode FROM "
-                "chaika.web_users WHERE id=%s AND active",
-                (user_id,),
-            ).fetchone()
-        if not user:
-            raise HTTPException(403, "Доступ к Chaika Team не назначен или отключён.")
-        if user.get("password_change_required"):
-            return Scope(user, (), None, (), ())
-        if not IIKO_SECTIONS.intersection(sections_for(user)):
-            return Scope(user, (), None, (), ())
-        if user.get("warehouse_scope_mode", "all") == "selected":
-            return self.scope(user_id)
-        if not (ANALYTICS_SECTIONS - {"invoices", "outgoing"}).intersection(
-            sections_for(user)
-        ) and not user.get("all_departments", user["role"] == "owner"):
-            with self.connection() as db:
+            user = self._active_profile(db, user_id).fetchone()
+            if not user:
+                raise HTTPException(403, "Доступ к Chaika Team не назначен или отключён.")
+            if user.get("password_change_required"):
+                check_temporary_password(latest_reset(db, user_id))
+                return Scope(user, (), None, (), ())
+            sections = sections_for(user)
+            if not IIKO_SECTIONS.intersection(sections):
+                return Scope(user, (), None, (), ())
+            if (
+                user.get("warehouse_scope_mode", "all") != "selected"
+                and not (
+                    ANALYTICS_SECTIONS - {"invoices", "outgoing"} - FINANCE_SECTIONS
+                ).intersection(sections)
+                and not user.get("all_departments", user["role"] == "owner")
+            ):
                 analytics_grant = db.execute(
                     "SELECT department_id FROM chaika.web_department_access WHERE user_id=%s "
                     "AND source_id='primary' LIMIT 1",
                     (user_id,),
                 ).fetchone()
-            if not analytics_grant:
-                return Scope(user, (), None, (), ())
-        return self.scope(user_id)
+                if not analytics_grant:
+                    return Scope(user, (), None, (), ())
+            return self._read_scope(db, user_id, user=user)
 
-    def complete_password_change(self, user_id: UUID) -> None:
-        """Called only after Auth confirms a new password for this authenticated account."""
+    @contextmanager
+    def changing_password(self, user_id: UUID, *, recovery_issued_at=None):
+        """Serialize profile and Telegram updates with owner resets. Clear on success only."""
         self._pool.open()
-        with self._pool.connection() as db, db.transaction():
+        with self._pool.connection() as db, db.transaction(), db.cursor(row_factory=dict_row) as c:
             db.execute("SET LOCAL statement_timeout='15000ms'")
-            changed = db.execute(
+            try:
+                user = c.execute(
+                    "SELECT revision,password_change_required FROM chaika.web_users "
+                    "WHERE id=%s AND active FOR UPDATE NOWAIT", (user_id,),
+                ).fetchone()
+            except LockNotAvailable:
+                raise HTTPException(409, BUSY) from None
+            if not user:
+                raise HTTPException(403, "Доступ к Chaika Team не назначен или отключён.")
+            if user["password_change_required"] or recovery_issued_at is not None:
+                last = latest_reset(c, user_id)
+                if recovery_issued_at is not None:
+                    if last and recovery_issued_at <= last["created_at"]:
+                        raise HTTPException(400, "Ссылка устарела. Запросите новую в Telegram.")
+                    if last and last["action"] == STARTED:
+                        check_temporary_password(last)
+                else:
+                    check_temporary_password(last)
+            yield
+            changed = c.execute(
                 "UPDATE chaika.web_users SET password_change_required=false,"
-                "password_changed_at=now() WHERE id=%s AND active RETURNING id",
-                (user_id,),
+                "password_changed_at=clock_timestamp() WHERE id=%s AND active AND revision=%s "
+                "RETURNING id",
+                (user_id, user["revision"]),
             ).fetchone()
             if not changed:
-                raise HTTPException(403, "Доступ к Chaika Team не назначен или отключён.")
+                raise HTTPException(409, BUSY)
 
     def deposit_users(self):
         with self.connection() as db:
@@ -373,12 +481,23 @@ class Repository:
             )
 
     def metadata(self, scope):
-        archived = self.sync_policy().archived_departments if scope.departments else frozenset()
-        departments = tuple(
-            {**department, "archived": str(department["id"]) in archived}
-            for department in scope.departments
+        departments = []
+        assigned = set(sections_for(scope.user))
+        finance_only = bool(assigned & FINANCE_SECTIONS) and not assigned.intersection(
+            IIKO_SECTIONS - FINANCE_SECTIONS
         )
-        if not scope.departments or scope.warehouse_restricted:
+        if scope.departments:
+            policy = self.sync_policy()
+            departments = [
+                {
+                    **department,
+                    "archived": str(department["id"]) in policy.archived_departments,
+                    "sync_enabled": policy.permits([department["id"]]),
+                }
+                for department in scope.departments
+                if not finance_only or department["type"] == "DEPARTMENT"
+            ]
+        if not departments or scope.warehouse_restricted or finance_only:
             return serial(
                 {
                     "user": scope.user,
@@ -415,16 +534,21 @@ class Repository:
         *,
         live_bundle=None,
         compare="previous",
+        trend_only=False,
     ):
         require_warehouse_section(scope, "overview")
         if scope.warehouse_restricted:
-            return serial(self.warehouse_sales.overview(scope, start, end, granularity))
-        with self.connection(repeatable=True) as db:
             return serial(
-                read_overview(
-                    db, scope, start, end, granularity, live_bundle=live_bundle, compare=compare
+                self.warehouse_sales.overview(
+                    scope, start, end, granularity, trend_only=trend_only, compare=compare
                 )
             )
+        with self.connection(repeatable=True) as db:
+            result = read_overview(
+                db, scope, start, end, granularity, live_bundle=live_bundle,
+                trend_only=trend_only, compare=compare,
+            )
+        return serial(result)
 
     def menu_engineering(self, scope, start: date, end: date):
         require_warehouse_section(scope, "sales")
@@ -441,6 +565,8 @@ class Repository:
         dish_id=None,
         dish_name=None,
         live_bundle=None,
+        with_scope_coverage=False,
+        db=None,
     ):
         require_warehouse_section(scope, "sales")
         if kind not in {"daily", "dishes", "payments", "discounts", "returns", "waiters", "hours"}:
@@ -452,9 +578,13 @@ class Repository:
             loaded_dates = sorted({row["business_date"] for row in coverage})
             live_bundle = None
         else:
-            with self.connection() as db:
+            # Allocation writes already hold actor/venue locks in this transaction.
+            # Reuse it instead of waiting for another connection from the same pool.
+            with (nullcontext(db) if db is not None else self.connection()) as db:
                 coverage = db.execute(
-                    "SELECT d.business_date,s.checks,r.observed_at FROM chaika.sales_report_days d "
+                    "SELECT d.business_date,s.checks,r.observed_at,"
+                    "r.request->'filters'->'Department.Id' AS department_filter "
+                    "FROM chaika.sales_report_days d "
                     "JOIN chaika.sales_report_sets s ON s.id=d.current_set_id "
                     "JOIN chaika.sales_reports r ON r.set_id=d.current_set_id "
                     "WHERE d.source_id='primary' AND d.business_date BETWEEN %s AND %s "
@@ -593,23 +723,24 @@ class Repository:
                         **totals([r for r in result if r["dimensions"]["HourOpen"] == hour]),
                     }
                 )
-        return serial(
-            {
-                "kind": kind,
-                "reconciliation_issues": reconciliation_issues,
-                "rows": result,
-                "totals": totals(result if complete else []),
-                "hourly": hourly,
-                "payment_groups": payment_groups,
-                "discount_groups": discount_groups,
-                "loaded_dates": loaded_dates,
-                "partial_days": partial_days(coverage),
-                "missing_dates": missing_dates,
-                "complete": complete,
-                "start": start,
-                "end": end,
-            }
-        )
+        report = {
+            "kind": kind,
+            "reconciliation_issues": reconciliation_issues,
+            "rows": result,
+            "totals": totals(result if complete else []),
+            "hourly": hourly,
+            "payment_groups": payment_groups,
+            "discount_groups": discount_groups,
+            "loaded_dates": loaded_dates,
+            "partial_days": partial_days(coverage, scope.ids),
+            "missing_dates": missing_dates,
+            "complete": complete,
+            "start": start,
+            "end": end,
+        }
+        if with_scope_coverage:
+            report["incomplete_scope_dates"] = financial_scope_gaps(coverage, result, scope.ids)
+        return serial(report)
 
     def purchase_prices(
         self,
@@ -619,34 +750,55 @@ class Repository:
         selection=None,
         *,
         recent_only=True,
+        recent_period=None,
         include_impact=False,
+        top_increases=False,
+        document_id=None,
     ):
-        with self.connection(repeatable=True) as db:
-            report = read_purchase_prices(
-                db,
-                scope,
-                self.resource_query(scope, "invoices"),
-                kind,
-                exclude_household,
-                selection,
-                recent_only=recent_only,
-            )
-            if selection is None and include_impact:
-                add_prepared_impacts(db, scope, report)
-            return serial(report)
-
-    def purchase_impact(self, scope, selection, analysis_department_id=None, all_departments=False):
-        with self.connection(repeatable=True) as db:
-            return serial(
-                read_purchase_impact(
+        try:
+            with self.connection(repeatable=True) as db:
+                report = read_purchase_prices(
                     db,
                     scope,
                     self.resource_query(scope, "invoices"),
+                    kind,
+                    exclude_household,
                     selection,
-                    analysis_department_id,
-                    all_departments,
+                    recent_only=recent_only,
+                    recent_period=recent_period,
+                    top_increases=top_increases,
+                    require_prepared=kind in {"receipts", "warehouse"},
+                    **({"document_id": document_id} if document_id else {}),
                 )
-            )
+                if selection is None and include_impact and kind != "warehouse":
+                    add_prepared_impacts(db, scope, report)
+            return serial(report)
+        except ValueError as exc:
+            if str(exc) == "receipt_preparation_pending":
+                raise receipt_preparation_pending() from exc
+            raise
+
+    def purchase_impact(
+        self, scope, selection, analysis_department_id=None, all_departments=False, kind="all"
+    ):
+        try:
+            with self.connection(repeatable=True) as db:
+                return serial(
+                    read_purchase_impact(
+                        db,
+                        scope,
+                        self.resource_query(scope, "invoices"),
+                        selection,
+                        analysis_department_id,
+                        all_departments,
+                        kind=kind,
+                        require_prepared=kind == "receipts",
+                    )
+                )
+        except ValueError as exc:
+            if str(exc) == "receipt_preparation_pending":
+                raise receipt_preparation_pending() from exc
+            raise
 
     def resource_query(self, scope, resource):
         """All expressions below are fixed code; external values are bound parameters."""
@@ -753,21 +905,24 @@ class Repository:
         elif resource == "charts":
             base = (
                 "chaika.assembly_charts t LEFT JOIN chaika.products p ON "
-                "p.source_id=t.source_id AND p.id=t.product_id"
+                "p.source_id=t.source_id AND p.id=t.product_id "
+                "LEFT JOIN chaika.product_groups g ON g.source_id=t.source_id AND g.id=p.group_id"
             )
             fields = (
                 "t.id,t.source_id,COALESCE(p.name,t.product_id::text) AS title,"
-                "t.product_id,t.date_from,t.date_to,t.assembled_amount AS amount,"
+                "t.product_id,p.num,g.id AS group_id,t.date_from,t.date_to,"
+                "t.assembled_amount AS amount,"
                 "t.last_seen_at"
             )
             columns = [
                 ("title", "Блюдо / полуфабрикат"),
+                ("num", "Артикул"),
                 ("date_from", "Действует с"),
                 ("date_to", "Действует до"),
                 ("amount", "Выход"),
             ]
             day = None
-            search = "concat_ws(' ',p.name,t.product_id)"
+            search = "concat_ws(' ',p.name,p.num,p.code,t.product_id::text)"
         elif resource == "cash-shifts":
             base = (
                 "chaika.cash_shifts t LEFT JOIN chaika.corporate_nodes n ON "
@@ -840,14 +995,65 @@ class Repository:
         )
 
     def resources(
-        self, scope, resource, start=None, end=None, q="", offset=0, item_id=None, status=None
+        self,
+        scope,
+        resource,
+        start=None,
+        end=None,
+        q="",
+        offset=0,
+        item_id=None,
+        status=None,
+        *,
+        view=None,
+        folder=None,
     ):
         spec = self.resource_query(scope, resource)
+        if status and resource not in {"invoices", "outgoing", "writeoffs", "transfers"}:
+            raise HTTPException(422, "Фильтр статуса доступен для документов.")
+        if view == "folders" and resource == "charts":
+            with self.connection(repeatable=True) as db:
+                groups = db.execute(
+                    "SELECT id,parent_id,name FROM chaika.product_groups WHERE source_id='primary'"
+                ).fetchall()
+                direct = db.execute(
+                    "SELECT g.id AS group_id,count(*) AS count FROM "
+                    + spec["base"]
+                    + " WHERE t.source_id='primary' AND "
+                    + spec["guard"]
+                    + " GROUP BY g.id",
+                    spec["params"],
+                ).fetchall()
+            parents = chart_group_parents(groups)
+            counts = {key: 0 for key in parents}
+            ungrouped = 0
+            for row in direct:
+                if row["group_id"] is None:
+                    ungrouped += row["count"]
+                    continue
+                node = row["group_id"]
+                while node is not None:
+                    counts[node] += row["count"]
+                    node = parents[node]
+            return serial(
+                {
+                    "folders": [
+                        {
+                            "id": row["id"],
+                            "parent_id": parents[row["id"]],
+                            "name": row["name"],
+                            "count": counts[row["id"]],
+                        }
+                        for row in groups
+                        if counts[row["id"]]
+                    ],
+                    "total": sum(row["count"] for row in direct),
+                    "ungrouped": ungrouped,
+                }
+            )
         clauses = ["t.source_id='primary'", spec["guard"]]
         params = list(spec["params"])
         if status:
-            if resource not in {"invoices", "outgoing", "writeoffs", "transfers"}:
-                raise HTTPException(422, "Фильтр статуса доступен для документов.")
             clauses.append("t.status=%s")
             params.append(status)
         if item_id:
@@ -862,7 +1068,32 @@ class Repository:
                 params.append(
                     "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
                 )
-        with self.connection() as db:
+        connection = (
+            self.connection(repeatable=True)
+            if resource == "charts" and folder is not None
+            else self.connection()
+        )
+        with connection as db:
+            if resource == "charts" and folder is not None:
+                if folder == "ungrouped":
+                    clauses.append("(p.group_id IS NULL OR g.id IS NULL)")
+                else:
+                    groups = db.execute(
+                        "SELECT id,parent_id FROM chaika.product_groups WHERE source_id='primary'"
+                    ).fetchall()
+                    parents = chart_group_parents(groups)
+                    if folder not in parents:
+                        return serial(
+                            {
+                                "rows": [],
+                                "total": 0,
+                                "columns": [{"key": k, "label": v} for k, v in spec["columns"]],
+                                "offset": offset,
+                                "limit": 50,
+                            }
+                        )
+                    clauses.append("g.id=ANY(%s::uuid[])")
+                    params.append(chart_group_descendants(parents, folder))
             count = db.execute(
                 "SELECT count(*) AS n FROM " + spec["base"] + " WHERE " + " AND ".join(clauses),
                 params,
@@ -875,7 +1106,13 @@ class Repository:
                 + " WHERE "
                 + " AND ".join(clauses)
                 + " ORDER BY "
-                + (spec["day"] + " DESC," if spec["day"] else "")
+                + (
+                    "p.name IS NULL,p.name,t.product_id,t.date_from DESC,"
+                    if resource == "charts" and item_id is None
+                    else spec["day"] + " DESC,"
+                    if spec["day"]
+                    else ""
+                )
                 + "t.id LIMIT 50 OFFSET %s",
                 [*params, offset],
             ).fetchall()
@@ -1089,9 +1326,56 @@ class Repository:
                 )
             )
 
-    def status(self, scope):
+    def status(self, scope, *, schedule_only=False):
         require_warehouse_section(scope, "status")
+        show_schedule = scope.unrestricted and self.settings.sync_enabled
+        if schedule_only and not show_schedule:
+            return {"scheduled": []}
         with self.connection() as db:
+            scheduled = []
+            if show_schedule:
+                from app.scheduler import JOBS
+
+                latest = db.execute(
+                    "SELECT DISTINCT ON (job) job,status,slot,started_at,finished_at,"
+                    "error_code,"
+                    "next_retry_at,attempts FROM chaika.scheduled_sync_runs "
+                    "ORDER BY job,slot DESC"
+                ).fetchall()
+                by_key = {r["job"]: r for r in latest}
+                from app.manual_sync import available, manual_state
+                from app.manual_sync import latest as manual_latest
+
+                ready = available(db)
+                requests = manual_latest(db)
+                now = db.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+                active = {
+                    row["job"]
+                    for row in db.execute(
+                        "SELECT DISTINCT job FROM chaika.scheduled_sync_runs "
+                        "WHERE status='running'"
+                    ).fetchall()
+                }
+                scheduled = [
+                    {
+                        "job": j.key,
+                        "label": j.label,
+                        "schedule": j.schedule,
+                        **by_key.get(j.key, {"status": "waiting"}),
+                        "scheduler_available": ready,
+                        "manual": manual_state(
+                            requests.get(j.key),
+                            now,
+                            ready=ready,
+                            authorized=bool(scope.user.get("is_portal_admin")),
+                            automatic_running=j.key in active,
+                        ),
+                    }
+                    for j in JOBS
+                ]
+            if schedule_only:
+                return serial({"scheduled": scheduled})
+
             coverage = db.execute(
                 "SELECT d.source_id,n.name AS restaurant,min(d.event_date) AS date_from,"
                 "max(d.event_date) AS date_to,count(*) AS days,max(d.observed_at) AS "
@@ -1102,53 +1386,12 @@ class Repository:
                 (list(scope.rms_ids),),
             ).fetchall()
             runs = []
-            scheduled = []
             if scope.unrestricted:
                 runs = db.execute(
                     "SELECT job,status,started_at,finished_at,error_code,counts->>'resource' "
                     "AS resource,counts->>'completed_through' AS completed_through FROM "
                     "chaika.sync_runs ORDER BY started_at DESC LIMIT 20"
                 ).fetchall()
-                if self.settings.sync_enabled:
-                    from app.scheduler import JOBS
-
-                    latest = db.execute(
-                        "SELECT DISTINCT ON (job) job,status,slot,started_at,finished_at,"
-                        "error_code,"
-                        "next_retry_at,attempts FROM chaika.scheduled_sync_runs "
-                        "ORDER BY job,slot DESC"
-                    ).fetchall()
-                    by_key = {r["job"]: r for r in latest}
-                    from app.manual_sync import available, manual_state
-                    from app.manual_sync import latest as manual_latest
-
-                    ready = available(db)
-                    requests = manual_latest(db)
-                    now = db.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
-                    active = {
-                        row["job"]
-                        for row in db.execute(
-                            "SELECT DISTINCT job FROM chaika.scheduled_sync_runs "
-                            "WHERE status='running'"
-                        ).fetchall()
-                    }
-                    scheduled = [
-                        {
-                            "job": j.key,
-                            "label": j.label,
-                            "schedule": j.schedule,
-                            **by_key.get(j.key, {"status": "waiting"}),
-                            "scheduler_available": ready,
-                            "manual": manual_state(
-                                requests.get(j.key),
-                                now,
-                                ready=ready,
-                                authorized=bool(scope.user.get("is_portal_admin")),
-                                automatic_running=j.key in active,
-                            ),
-                        }
-                        for j in JOBS
-                    ]
             observations = (
                 db.execute(
                     "SELECT resource,max(observed_at) AS observed_at FROM "

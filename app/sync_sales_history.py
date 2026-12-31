@@ -24,6 +24,7 @@ from app.import_sales_review import KINDS, parse_review, publish
 from app.integrations.iiko.client import IikoClient
 from app.integrations.iiko.errors import IikoError
 from app.services.iiko_auth import IikoAuthService
+from app.services.shared_reports import SharedReports
 from app.services.sync_jobs import write_json
 from app.sync_references import SyncError, configured_sources, reference_lock, register_sources
 from app.sync_scope import load_scope, skipped
@@ -118,7 +119,7 @@ async def collect_day(
     *,
     end: date | None = None,
 ):
-    """Keep RAW on failure; publish only complete captures with confirmed logout."""
+    """Keep RAW on failure; publish only captures with a confirmed session state."""
     (root / "raw").mkdir(parents=True, mode=0o700)
     manifest = dict(
         business_date=day.isoformat(),
@@ -130,8 +131,11 @@ async def collect_day(
     )
     if end is not None:
         manifest.update(date_to=end.isoformat(), capture_id=str(uuid4()))
-    client = IikoClient(settings)
-    auth = IikoAuthService(settings, client)
+    shared = getattr(settings, "iiko_shared_read_sessions", False)
+    client = SharedReports(settings) if shared else IikoClient(settings)
+    auth = client if shared else IikoAuthService(settings, client)
+    if shared:
+        manifest["session_mode"] = "shared"
     try:
         for kind in REPORT_ORDER:
             if stop.is_set():
@@ -154,8 +158,10 @@ async def collect_day(
         raise
     finally:
         try:
-            manifest["logout"] = (await auth.logout()).state
-            if manifest["logout"] != "logged_out":
+            status = await auth.finish_read() if shared else await auth.logout()
+            manifest["logout"] = status.state
+            accepted = {"logged_out", "token_cached"} if shared else {"logged_out"}
+            if status.state not in accepted:
                 raise SyncError("sales_logout_failed")
         except Exception as error:
             manifest["errors"]["logout"] = error_code(error)
@@ -347,11 +353,14 @@ def synchronize_history(
                     (source.id, start, end),
                 ).fetchall()
             }
-            # Release any token cached by the technical API before using this worker's session.
-            with httpx.Client(timeout=30, trust_env=False) as http:
-                response = http.post("http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout")
-                if response.status_code != 200 or response.json().get("state") != "logged_out":
-                    raise SyncError("sales_api_logout_failed")
+            if not getattr(settings, "iiko_shared_read_sessions", False):
+                # Release the collector token before taking a separate worker licence.
+                with httpx.Client(timeout=30, trust_env=False) as http:
+                    response = http.post(
+                        "http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout"
+                    )
+                    if response.status_code != 200 or response.json().get("state") != "logged_out":
+                        raise SyncError("sales_api_logout_failed")
             write_json(
                 directory / "sales-process.json",
                 dict(pid=os.getpid(), date_from=start.isoformat(), date_to=end.isoformat()),

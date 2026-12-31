@@ -3,115 +3,153 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from app.web.permissions import sections_for
+from fastapi import HTTPException
+
+from app.documents import reads
+from app.documents.policy import SECTIONS, actor, stores_for, table
+from app.web import balances
+from app.web.permissions import require_section, require_warehouse_section
 from app.web.repository import serial
 
 
-def read_action_center(repo, scope, documents_service=None) -> dict:
-    allowed = set(sections_for(scope.user))
-    top_price_increases = []
-    if "purchase-prices" in allowed and not scope.warehouse_restricted:
-        try:
-            report = repo.purchase_prices(
-                scope, "unlinked", True, recent_only=True, include_impact=False
-            )
-            rising = [
-                row
-                for row in report.get("rows", [])
-                if row.get("percent") is not None and Decimal(str(row["percent"])) > 0
-            ]
-            rising.sort(key=lambda r: Decimal(str(r["percent"])), reverse=True)
-            top_price_increases = [
-                {
-                    "product_id": r["product_id"],
-                    "unit_id": r["unit_id"],
-                    "linked": r["linked"],
-                    "product": r["product"],
-                    "unit": r["unit"],
-                    "percent": r["percent"],
-                    "delta": r["delta"],
-                    "current_price": r["current"]["price"],
-                    "previous_price": r["previous"]["price"],
-                    "date": r["current"]["date"],
-                }
-                for r in rising[:3]
-            ]
-        except Exception:
-            top_price_increases = []
+def _price_increases(repo, scope):
+    # Keep the warehouse report's order by lot cost. A zero previous price has
+    # no meaningful percentage, even if the change in rubles is positive.
+    report = repo.purchase_prices(
+        scope,
+        "warehouse",
+        True,
+        recent_only=True,
+        recent_period="month",
+        include_impact=False,
+        top_increases=True,
+    )
+    return [
+        {
+            "product_id": row["product_id"],
+            "store_id": row["store_id"],
+            "document_id": row["document_id"],
+            "unit_id": row["unit_id"],
+            "linked": row["linked"],
+            "product": row["product"],
+            "store": row["store"],
+            "unit": row["unit"],
+            "percent": row["percent"],
+            "delta": row["delta"],
+            "lot_delta": row["lot_delta"],
+            "current_price": row["current"]["price"],
+            "previous_price": row["previous"]["price"],
+            "date": row["current"]["date"],
+        }
+        for row in report["rows"]
+        if row["percent"] is not None and Decimal(str(row["percent"])) > 0
+    ][:3]
 
-    negative_stock_count = 0
-    negative_stock_items = []
-    sync_failures = []
+
+def _negative_stock(repo, scope):
+    # A partial sync can advance one warehouse without covering its neighbours.
+    where, params = balances.filters(scope)
     with repo.connection(repeatable=True) as db:
-        if "balances" in allowed and scope.store_ids:
-            latest = db.execute(
-                "SELECT id, accounting_timestamp FROM chaika.store_balance_reports "
-                "WHERE source_id='primary' ORDER BY accounting_timestamp DESC LIMIT 1"
-            ).fetchone()
-            if latest:
-                neg_rows = db.execute(
-                    "SELECT r.store_id, COALESCE(s.name, r.store_id::text) AS store, "
-                    "r.product_id, COALESCE(p.name, r.product_id::text) AS product, "
-                    "r.amount, r.sum "
-                    "FROM chaika.store_balance_rows r "
-                    "LEFT JOIN chaika.stores s ON s.source_id='primary' AND s.id=r.store_id "
-                    "LEFT JOIN chaika.products p ON p.source_id='primary' AND p.id=r.product_id "
-                    "WHERE r.report_id=%s AND r.store_id=ANY(%s::uuid[]) AND r.amount < 0 "
-                    "ORDER BY r.amount ASC LIMIT 6",
-                    (latest["id"], list(scope.store_ids)),
-                ).fetchall()
-                count_row = db.execute(
-                    "SELECT COUNT(*) AS n FROM chaika.store_balance_rows "
-                    "WHERE report_id=%s AND store_id=ANY(%s::uuid[]) AND amount < 0",
-                    (latest["id"], list(scope.store_ids)),
-                ).fetchone()
-                negative_stock_count = int(count_row["n"]) if count_row else 0
-                negative_stock_items = neg_rows[:5]
+        rows = db.execute(
+            balances.LATEST
+            + "SELECT count(*) OVER () AS total, i.store_id, "
+            "COALESCE(s.name,i.store_id::text) AS store, i.product_id, "
+            "COALESCE(p.name,i.product_id::text) AS product, i.amount, i.sum, "
+            "(r.frozen OR i.origin_snapshot_id IS NOT NULL) AS frozen FROM "
+            + balances.BASE
+            + " WHERE i.amount < 0 AND "
+            + where
+            + " ORDER BY i.amount,i.store_id,i.product_id,i.line_num LIMIT 5",
+            params,
+        ).fetchall()
+    count = rows[0]["total"] if rows else 0
+    for row in rows:
+        del row["total"]
+    return {"count": count, "items": rows}
 
-        if "status" in allowed and not scope.warehouse_restricted:
-            failed = db.execute(
-                "SELECT DISTINCT ON (job) job, slot, status, error_code, finished_at "
-                "FROM chaika.scheduled_sync_runs "
-                "ORDER BY job, slot DESC"
-            ).fetchall()
-            sync_failures = [row for row in failed if row["status"] == "failed"]
 
-    pending_documents = {"available": False, "transfers": 0, "writeoffs": 0, "total": 0}
-    if (
-        documents_service is not None
-        and hasattr(documents_service, "dispatch")
-        and ({"transfers", "writeoffs"} & allowed)
-    ):
-        counts = {"transfers": 0, "writeoffs": 0}
-        try:
-            for section, kind in (("transfers", "waybill"), ("writeoffs", "writeoff")):
-                if section not in allowed:
-                    continue
-                listing = documents_service.dispatch(
-                    scope.user["id"],
-                    "GET",
-                    kind,
-                    params={"status": "pending", "limit": "1"},
-                )
-                counts[section] = int(listing.get("total", 0))
-            pending_documents = {
-                "available": True,
-                "transfers": counts["transfers"],
-                "writeoffs": counts["writeoffs"],
-                "total": counts["transfers"] + counts["writeoffs"],
-            }
-        except Exception:
-            pending_documents = {"available": False, "transfers": 0, "writeoffs": 0, "total": 0}
+def _approval_count(db, scope, kind):
+    try:
+        user = actor(db, scope.user["id"], kind=kind)
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            return None  # The portal account may have no linked document profile.
+        raise
+
+    # The listing total includes documents the user can only view. Reuse its
+    # view and submission-state checks, plus the action required on this side
+    # of the transfer (including discrepancies returned to the sender).
+    stores = set(scope.store_ids).intersection(stores_for(db, user["id"], kind, "view"))
+    approve = stores.intersection(stores_for(db, user["id"], kind, "approve"))
+    edit = (
+        stores.intersection(stores_for(db, user["id"], kind, "edit"))
+        if kind == "waybill"
+        else set()
+    )
+    if not approve and not edit:
+        return None
+    where, params = reads.filters(db, user, kind, {"status": "Created"})
+    parent, _ = table(kind)
+    if kind == "waybill":
+        where += (
+            " AND ((d.counteragent_id=ANY(%s::uuid[]) AND d.receipt_state!='pending_sender')"
+            " OR (d.store_id=ANY(%s::uuid[]) AND d.receipt_state='pending_sender'))"
+        )
+        params.extend([list(approve), list(edit)])
+    else:
+        where += " AND d.store_id=ANY(%s::uuid[])"
+        params.append(list(approve))
+    query = f"SELECT count(*) AS n FROM {parent} d WHERE {where}"
+    return db.execute(query, params).fetchone()["n"]
+
+
+def _pending_documents(service, scope, allowed):
+    counts = {}
+    kinds = [kind for kind, section in SECTIONS.items() if section in allowed]
+    if kinds and scope.store_ids and hasattr(service, "database"):
+        with service.database.connection(readonly=True) as db:
+            for kind in kinds:
+                count = _approval_count(db, scope, kind)
+                if count is not None:
+                    counts[SECTIONS[kind]] = count
+    return {
+        "available": bool(counts),
+        "transfers_available": "transfers" in counts,
+        "writeoffs_available": "writeoffs" in counts,
+        "transfers": counts.get("transfers", 0),
+        "writeoffs": counts.get("writeoffs", 0),
+        "total": sum(counts.values()),
+    }
+
+
+def read_action_center(repo, scope, documents_service=None) -> dict:
+    require_section(scope.user, "overview")
+    require_warehouse_section(scope, "overview")
+    # Never infer grants to secondary sections from a legacy overview profile.
+    allowed = set(scope.user.get("sections", ()))
+    has_stores = scope.unrestricted or bool(scope.store_ids)
+    prices = []
+    if "purchase-prices" in allowed and has_stores:
+        prices = _price_increases(repo, scope)
+    stock = {"count": 0, "items": []}
+    if "balances" in allowed and has_stores:
+        stock = _negative_stock(repo, scope)
+    sync_failures = []
+    if "status" in allowed and scope.unrestricted:
+        scheduled = repo.status(scope, schedule_only=True)["scheduled"]
+        sync_failures = [
+            {key: row.get(key) for key in ("job", "slot", "status", "error_code", "finished_at")}
+            for row in scheduled
+            if row["status"] == "failed"
+        ]
+    pending_documents = _pending_documents(documents_service, scope, allowed)
 
     return serial(
         {
             "generated_at": datetime.now(UTC),
             "pending_documents": pending_documents,
-            "top_price_increases": top_price_increases,
-            "negative_stock": {
-                "count": negative_stock_count,
-                "items": negative_stock_items,
-            },
+            "top_price_increases": prices,
+            "negative_stock": stock,
             "sync_failures": sync_failures,
         }
     )
