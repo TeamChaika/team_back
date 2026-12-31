@@ -82,7 +82,15 @@ class Selection(BaseModel):
         return self.product_id, None, self.unit_id, self.linked
 
 
+class InventoryContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start: date
+    end: date
+    side: Literal["", "Бар", "Кухня"] = ""
+
+
 class Context(BaseModel):
+    inventory: InventoryContext | None = None
     model_config = ConfigDict(extra="forbid")
     product: Selection | None = None
     kind: Literal["all", "unlinked", "linked", "receipts", "warehouse"] = "unlinked"
@@ -440,6 +448,7 @@ class DataTools:
         indicators=None,
         documents=None,
         stock_reader=None,
+        inventories=None,
         question="",
         today=None,
     ):
@@ -449,8 +458,11 @@ class DataTools:
         self.annual_window = year_to_date(question, self.today)
         self.volume_question = annual_or_volume(question)
         self.stock_reader = stock_reader
-        self.ledger_question = stock_question(question)
+        self.question, self.inventories = question, inventories
+        self.ledger_question = stock_question(question) or bool(context.inventory)
         self.ledger_window = stock_window(question, self.today) if self.ledger_question else None
+        if context.inventory and not self.ledger_window and not self.window:
+            self.ledger_window = context.inventory.start, context.inventory.end
         self.general_revenue = revenue_question(question)
         self.shifts, self.live_sales = shifts, live_sales
         self.indicators, self.documents = indicators, documents

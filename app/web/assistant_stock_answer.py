@@ -98,6 +98,9 @@ def top(report, page):
 
 
 def stock_reply(r, _answer="", *, page=1):
+    if "inventory_answer" in r:
+        header, groups, footer = r["inventory_answer"]
+        return paged(header, groups, page, footer)
     if "error" in r:
         options = ", ".join(f"{p['name']} ({p['code']})" for p in r.get("candidates", []))
         return r["error"] + (" " + options if options else "")

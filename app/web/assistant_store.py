@@ -30,6 +30,7 @@ def same_context(stored, current):
         "mode": "purchases",
         "recent_period": None,
         "warehouse_store": None,
+        "inventory": None,
         "warehouse_product": None,
         "direction": "all",
         "threshold": 0,
