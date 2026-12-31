@@ -1,6 +1,7 @@
 """Chaika host release gate. Only locally built, pinned Coolify images are eligible."""
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -571,9 +572,30 @@ def status():
     print("Edge", on_edge(state), "Ready", healthy(state["slot"]), "Hold", (ROOT / "hold").exists())
 
 
-def main():
+def acquire_release_lock(lock, action):
     import fcntl
 
+    # Only periodic reconciliation can be deferred. Never queue a user action
+    # (especially rollback) against a possibly different active release.
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+            if action != "sync":
+                raise RuntimeError(f"controller busy, {action} was not started") from exc
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print("Sync deferred, controller lock busy for 5s. Next timer run will recheck.")
+                return False
+            time.sleep(min(0.25, remaining))
+        else:
+            return True
+
+
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "action", choices=["bootstrap", "sync", "rotate", "rollback", "status", "boot"]
@@ -581,7 +603,8 @@ def main():
     parser.add_argument("versions", nargs="*")
     args = parser.parse_args()
     with (ROOT / "lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not acquire_release_lock(lock, args.action):
+            return
         if args.action == "bootstrap":
             bootstrap(*args.versions)
         elif args.action == "status":

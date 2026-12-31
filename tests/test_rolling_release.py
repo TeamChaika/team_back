@@ -1,5 +1,6 @@
 """Deployment gates run against fakes, never a production socket."""
 
+import errno
 from types import SimpleNamespace
 
 import pytest
@@ -317,3 +318,113 @@ def test_gateway_records_only_sanitized_failure_metadata():
     ):
         assert private not in cfg.split("log_format", 1)[1].split(";", 1)[0]
     assert "proxy_next_upstream off;" in cfg
+
+
+@pytest.fixture
+def release_cli(monkeypatch, tmp_path):
+    pytest.importorskip("fcntl")
+    calls = []
+    (tmp_path / "commissioned").touch()
+    monkeypatch.setattr(r, "ROOT", tmp_path)
+    monkeypatch.setattr(r, "active", lambda: calls.append("active") or {"slot": "blue"})
+    monkeypatch.setattr(r, "reconcile", lambda force: calls.append(("sync", force)))
+    monkeypatch.setattr(r, "retire_idle", lambda state: calls.append("retire"))
+    monkeypatch.setattr(r, "docker", lambda *a, **kw: pytest.fail("unexpected Docker call"))
+    monkeypatch.setattr(r.sys, "argv", ["release.py", "sync"])
+
+    # Use a real Linux lock with a deterministic clock for the bounded wait.
+    def sleep(seconds):
+        assert 0 < seconds <= 0.25
+        clock.now += seconds
+        assert clock.now <= 5.01, "controller waited indefinitely"
+
+    clock = SimpleNamespace(now=0.0, monotonic=lambda: clock.now, sleep=sleep)
+    monkeypatch.setattr(r, "time", clock)
+    return calls
+
+
+def test_sync_waits_out_short_contention_then_runs_once(release_cli, monkeypatch):
+    import fcntl
+
+    with (r.ROOT / "lock").open("a") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        advance = r.time.sleep
+
+        def release_after_3s(seconds):
+            assert not release_cli
+            advance(seconds)
+            if r.time.now >= 3:
+                fcntl.flock(owner, fcntl.LOCK_UN)
+
+        monkeypatch.setattr(r.time, "sleep", release_after_3s)
+        r.main()
+    assert r.time.now == 3
+    assert release_cli == [("sync", False), "active", "retire"]
+
+
+def test_busy_timer_defers_without_touching_running_release_then_recovers(release_cli, capsys):
+    import fcntl
+
+    with (r.ROOT / "lock").open("a") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        r.main()
+        assert r.time.now == 5
+        assert release_cli == []
+        assert "deferred" in capsys.readouterr().out
+        with (r.ROOT / "lock").open("a") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    r.main()
+    assert release_cli == [("sync", False), "active", "retire"]
+
+
+def test_sync_checks_hold_after_waiting(release_cli, monkeypatch):
+    import fcntl
+
+    with (r.ROOT / "lock").open("a") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+
+        def pause(seconds):
+            (r.ROOT / "hold").touch()
+            fcntl.flock(owner, fcntl.LOCK_UN)
+
+        monkeypatch.setattr(r.time, "sleep", pause)
+        r.main()
+    assert (r.ROOT / "hold").exists()
+    assert release_cli == []
+
+
+@pytest.mark.parametrize("action", ["boot", "bootstrap", "rollback", "rotate", "status"])
+def test_busy_explicit_action_cannot_claim_success(release_cli, action):
+    import fcntl
+
+    r.sys.argv[1] = action
+    with (r.ROOT / "lock").open("a") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match="busy"):
+            r.main()
+    assert not release_cli and r.time.now == 0
+
+
+@pytest.mark.parametrize("cause", [errno.EACCES, errno.EIO, errno.EINPROGRESS])
+def test_lock_fault_is_not_contention(release_cli, monkeypatch, cause):
+    import fcntl
+
+    def broken(*args):
+        raise OSError(cause, "fault")
+
+    monkeypatch.setattr(fcntl, "flock", broken)
+    with pytest.raises(OSError) as exc:
+        r.main()
+    assert exc.value.errno == cause
+    assert not release_cli and r.time.now == 0
+
+
+def test_blocking_error_inside_release_is_not_lock_contention(release_cli, monkeypatch):
+    def broken(force):
+        raise BlockingIOError(errno.EAGAIN, "other resource")
+
+    monkeypatch.setattr(r, "reconcile", broken)
+    with pytest.raises(BlockingIOError, match="other resource"):
+        r.main()
+    assert release_cli == ["active", "retire"]
+    assert r.time.now == 0
