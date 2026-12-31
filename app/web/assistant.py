@@ -35,7 +35,7 @@ from app.web.assistant_procurement import (
 from app.web.assistant_purchase_answer import VOLUME_ACTION, VOLUME_RULES, purchase_reply
 from app.web.assistant_sales import REVENUE_ACTION, revenue_question, revenue_reply, sales_summary
 from app.web.assistant_stock import STOCK_RULES, StockArgs, stock_flow, stock_question, stock_window
-from app.web.assistant_stock_answer import stock_reply
+from app.web.assistant_stock_answer import stock_reply, stock_request
 from app.web.assistant_store import access_hash
 from app.web.assistant_warehouse import warehouse_history, warehouse_prices
 from app.web.coverage import ZONE
@@ -1095,10 +1095,13 @@ async def answer_question(repo, store, scope, payload, settings, *, transport=No
                     ]
                 )
             today = datetime.now(ZONE).date()
+            question, page = stock_request(payload.question, history["turns"])
+            if question != payload.question:
+                inputs.clear()
             inputs.append(
                 {
                     "role": "user",
-                    "content": payload.question
+                    "content": question
                     + "\nКонтекст страницы: "
                     + payload.context.model_dump_json(
                         exclude={"warehouse_departments", "warehouse_product", "warehouse_store"}
@@ -1108,7 +1111,7 @@ async def answer_question(repo, store, scope, payload, settings, *, transport=No
                 }
             )
             data_tools = DataTools(
-                repo, scope, payload.context, today=today, question=payload.question, **services
+                repo, scope, payload.context, today=today, question=question, **services
             )
             usage = {
                 "input_tokens": 0,
@@ -1183,7 +1186,9 @@ async def answer_question(repo, store, scope, payload, settings, *, transport=No
                         raise HTTPException(
                             422, "Уточните один товар или один рейтинг инвентаризаций."
                         )
-                    answer = stock_reply(await data_tools.call("stock_flow", calls[0][2]))
+                    answer = stock_reply(
+                        await data_tools.call("stock_flow", calls[0][2]), page=page
+                    )
                     break
                 for call_id, name, arguments in calls:
                     result = await data_tools.call(name, arguments)
