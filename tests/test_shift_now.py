@@ -266,6 +266,79 @@ def test_shared_single_flight_and_response_cannot_mutate_cache(settings):
         service.close()
 
 
+def test_cold_get_reads_authorized_last_known_once_before_refresh(settings):
+    repo = Repository()
+    release = Event()
+    calls = []
+    reads = []
+    clock = [100.0]
+    historical = {"asOf": "2026-01-01T10:00:00+03:00", "count": 3, "total": 99.0}
+
+    def read_many(departments):
+        calls.append(departments.copy())
+        return {"Italiaof2": historical, "POS5": historical}
+
+    def read_open(source):
+        assert release.wait(2)
+        raise SourceReadError(source, "чтение заказов", "нет соединения", retryable=True)
+
+    store = SimpleNamespace(
+        read_many=read_many,
+        read=lambda *args: (reads.append(args), historical)[1],
+        save=lambda *_: None,
+    )
+    service = service_for(
+        settings, repo, read_open=read_open, last_known_store=store, clock=lambda: clock[0]
+    )
+    scope = repo.scope(USER, A)
+    try:
+        first = service.get(scope)
+        state = first["sources"]["Italiaof2"]
+        assert state["state"] == "waiting" and state["lastKnown"] == historical
+        assert first["snapshots"] == []
+        assert first["closedDay"]["sources"]["Italiaof2"].get("lastKnown") is None
+        assert set(first["sources"]) == {"Italiaof2"}
+        assert calls == [{"Italiaof2": str(A)}]
+        service.get(scope)
+        assert len(calls) == 1
+        release.set()
+        wait_for_workers(service)
+        failed = service.get(scope)["sources"]["Italiaof2"]
+        assert failed["state"] == "error" and failed["lastKnown"] == historical
+        assert reads == []
+        clock[0] += 16
+        service.get(scope)
+        wait_for_workers(service)
+        assert reads == [("Italiaof2", A)]
+    finally:
+        release.set()
+        service.close()
+
+
+def test_cold_last_known_store_failure_does_not_stop_refresh(settings, caplog):
+    repo = Repository()
+    calls = []
+
+    def unavailable(departments):
+        calls.append(departments.copy())
+        raise RuntimeError("private database details")
+
+    service = service_for(
+        settings,
+        repo,
+        last_known_store=SimpleNamespace(read_many=unavailable, save=lambda *_: None),
+    )
+    scope = repo.scope(USER, A)
+    try:
+        assert service.get(scope)["sources"]["Italiaof2"]["state"] == "waiting"
+        wait_for_workers(service)
+        assert service.get(scope)["sources"]["Italiaof2"]["state"] == "ok"
+        assert len(calls) == 1
+        assert "private database details" not in caplog.text
+    finally:
+        service.close()
+
+
 def test_outage_backoff_expiry_sanitization_and_recovery(settings, caplog):
     repo = Repository()
     clock = [100.0]
