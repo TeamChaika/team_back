@@ -48,6 +48,8 @@ from app.web.employees import EmployeeCommand, EmployeeEditor, owner
 from app.web.finance_routes import create_finance_router
 from app.web.ha_bridge import create_ha_bridge_router
 from app.web.indicators import IndicatorQuery, IndicatorService, catalog, collect_reports
+from app.web.inventory_routes import inventory_routes
+from app.web.inventory_service import Inventories
 from app.web.kitchen_heatmap import AccountingDate, KitchenHeatmap, heatmap_enabled, kitchen_heatmap
 from app.web.live_sales import LiveSales
 from app.web.password_policy import require_personal_password
@@ -394,6 +396,8 @@ def create_portal(
         require_warehouse_section(scope, "deposits")
         return scope
 
+    inventories = Inventories(repo, stock_client(settings), indicators)
+    app.include_router(inventory_routes(report_access, inventories))
     app.include_router(create_deposits_router(deposit_access, repo))
     app.include_router(create_finance_router(access, repo, live_sales))
     app.include_router(create_shift_now_router(access, shift_now))
@@ -762,6 +766,7 @@ def create_portal(
         return dict(
             live_sales=live_sales, indicators=indicators, shifts=shift_now,
             stock_reader=stock_client(settings),
+            inventories=inventories,
             documents=service if web.documents_enabled and hasattr(service, "database") else None,
         )
 

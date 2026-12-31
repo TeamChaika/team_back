@@ -18,6 +18,7 @@ from app.services.stock_ledger import StockRead, inventory_line
 from app.web.assistant_procurement import _locations, year_to_date
 from app.web.assistant_product_search import product_choice
 from app.web.assistant_warehouse import _scope
+from app.web.inventory_assistant import inventory_reply
 
 log = logging.getLogger(__name__)
 STOCK_RULES = """
@@ -28,6 +29,11 @@ STOCK_RULES = """
 названное заведение. Остальные фильтры оставь пустыми строками. Для рейтинга разных
 товаров по каждому заведению оставь query пустым и используй view=shortages или surpluses,
 limit от 1 до 20. Начало и конец периода включительно, до 366 дней.
+Для отчёта об инвентаризациях доступны также view=regular (частые недостачи),
+months (по месяцам), pairs (пересортица), expense (доля от расхода), recipes (проверка
+товара и техкарт). Для отдела side=Бар или Кухня, тогда store пустой, например для
+бара Чайки venue=Чайка и side=Бар. При наличии контекста inventory используй его даты
+и отдел по умолчанию. Не подставляй склады и заведения из памяти.
 """
 
 
@@ -38,7 +44,10 @@ class StockArgs(BaseModel):
     end: date
     venue: str = Field(default="", max_length=150)
     store: str = Field(default="", max_length=150)
-    view: Literal["balance", "shortages", "surpluses"] = "balance"
+    view: Literal[
+        "balance", "shortages", "surpluses", "regular", "months", "pairs", "expense", "recipes"
+    ] = "balance"
+    side: Literal["", "Кухня", "Бар"] = ""
     limit: int = Field(default=10, ge=1, le=20)
 
 
@@ -46,7 +55,8 @@ def stock_question(question):
     text = question.casefold().replace("ё", "е")
     return bool(
         re.search(
-            r"инвентаризац|недостач|излиш[ке]|товарн\w* баланс|баланс\w* товар|"
+            r"инвентаризац|недостач|излиш[ке]|пересорт|товарн\w* расход|"
+            r"товарн\w* баланс|баланс\w* товар|"
             r"(?<!пере)движени[еяй] (?:товар|сырья|по |на |за )|"
             r"(?<!пере)движени\w*.*(?:склад|остат|год)|"
             r"(?:остат[ок]|расход\w* сырья).*"
@@ -188,6 +198,12 @@ async def stock_flow(data, args):
         and (args.end - args.start).days < 366
     ):
         return {"error": "Выберите до 366 дней без будущих дат."}
+    if getattr(data, "inventories", None) and (
+        args.view != "balance" or data.context.inventory or args.side
+    ):
+        result = await inventory_reply(data, args)
+        if result is not None:
+            return result
     selection = await run_in_threadpool(resolve, data, args)
     if "error" in selection:
         return selection

@@ -1,5 +1,7 @@
 # Карта backend Chaika Team
 
+[Инвентаризации](../app/web/inventory_routes.py) — чтение владельцем через GET /api/inventories, /expense, /product и /export. [Расчёт](../app/web/inventory_model.py) в копейках и тысячных применяется к снимку проведённых корректировок [сборщика](../app/services/stock_inventory.py). Зачёт только внутри заведения, отдела, товара и единицы. Расход считается отдельно по себестоимости продаж и проведённым списаниям складов с корректировками. При недоступной оценке долю не вычисляем. [ИИ](../app/web/inventory_assistant.py) и [Excel](../app/web/inventory_export.py) используют общий [сервис](../app/web/inventory_service.py). Проверки в [tests/test_inventories.py](../tests/test_inventories.py).
+
 Складской баланс владельца в ИИ-помощнике описан в [карте аналитики](CODEMAPS/analytics.md). [Проводки и независимые остатки](../app/services/stock_ledger.py) и [синхронизация инвентаризаций](../app/services/stock_inventory.py) используют общий сборщик iiko.
 
 Срез кода: **2026-10-03**, Git `7c48c412d5f8c225af34c99193206507fae4f0f1`.

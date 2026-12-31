@@ -82,6 +82,7 @@ def section_for_path(path):
     return {
         "assistant": "assistant",
         "menu-engineering": "sales",
+        "inventories": "balances",
         "action-center": "overview",
         "plans": "overview",
         "discount-details": "sales",
