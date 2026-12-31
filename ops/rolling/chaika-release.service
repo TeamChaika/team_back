@@ -1,0 +1,14 @@
+[Unit]
+Description=Validate and promote private Chaika Dashboard candidates
+After=docker.service chaika-release-boot.service
+Requires=docker.service
+ConditionPathExists=/opt/chaika-rolling/commissioned
+ConditionPathExists=!/opt/chaika-rolling/hold
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/chaika-rolling
+ExecStart=/usr/bin/python3 -B /opt/chaika-rolling/release.py sync
+TimeoutStartSec=420
+PrivateTmp=yes
+NoNewPrivileges=yes

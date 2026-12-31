@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch successful Dashboard builds in Coolify
+
+[Timer]
+OnBootSec=45
+OnUnitInactiveSec=20
+AccuracySec=2
+Unit=chaika-release.service
+
+[Install]
+WantedBy=timers.target
