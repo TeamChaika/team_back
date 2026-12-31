@@ -18,9 +18,14 @@ class DocumentDatabase(PermissionDatabase):
     analytics = False
     all_departments = False
     password_change_required = False
+    last_reset = None
+    profile_reads = 0
 
     def execute(self, sql, params=None):
+        if "chaika.portal_admin_audit" in sql:
+            return Rows([self.last_reset] if self.last_reset else [])
         if "chaika.web_users" in sql:
+            self.profile_reads += 1
             return Rows(
                 [
                     dict(
@@ -67,7 +72,10 @@ def test_document_user_enters_shell_without_any_analytics_grant():
     assert failure.value.status_code == 403
 
 
-@pytest.mark.parametrize("sections", [[], ["deposits"], ["transfers"], ["writeoffs"]])
+@pytest.mark.parametrize(
+    "sections",
+    [[], ["deposits"], ["transfers"], ["writeoffs"], ["deposits", "profit-loss-accounting"]],
+)
 def test_shell_does_not_grant_missing_restaurant_access(sections):
     repo, db = repository()
     db.sections = sections
@@ -81,6 +89,19 @@ def test_existing_document_analytics_grants_are_preserved():
     db.analytics = False
     db.all_departments = True
     assert repo.portal_scope(USER).unrestricted
+
+
+def test_portal_scope_reads_active_profile_once_per_request():
+    repo, db = repository()
+    db.sections = ["sales"]
+    db.analytics = True
+    assert A in repo.portal_scope(USER).ids
+    assert db.profile_reads == 1
+    db.active = False
+    with pytest.raises(HTTPException) as denied:
+        repo.portal_scope(USER)
+    assert denied.value.status_code == 403
+    assert db.profile_reads == 2
 
 
 def test_other_analytics_sections_still_require_restaurants():

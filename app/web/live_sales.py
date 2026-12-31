@@ -3,8 +3,9 @@
 import asyncio
 import logging
 from copy import deepcopy
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
@@ -16,7 +17,7 @@ import psycopg
 from fastapi import HTTPException
 
 from app.import_sales_review import METRICS, parse_review
-from app.sync_references import configured_sources, reference_lock
+from app.sync_references import configured_sources, reference_lock, shared_report_lock
 from app.sync_sales_history import approved_templates, collect_day, error_code
 from app.web.coverage import ZONE
 from app.web.sync_policy import SyncPolicy, read_policy
@@ -25,9 +26,10 @@ from app.web.warehouse_analytics import require_department_report
 log = logging.getLogger(__name__)
 
 
-def fetch_today(settings):
-    day = datetime.now(ZONE).date()
+def fetch_day(settings, day: date):
+    """Capture one immutable accounting date while the source scope is pinned."""
     source = configured_sources(settings)[0]
+    shared = getattr(settings, "iiko_shared_read_sessions", False)
     with (
         psycopg.connect(
             settings.database_url.get_secret_value(),
@@ -35,7 +37,7 @@ def fetch_today(settings):
             connect_timeout=10,
             application_name="chaika-live-sales",
         ) as db,
-        reference_lock(db),
+        (shared_report_lock(db) if shared else reference_lock(db)),
     ):
         policy = read_policy(db)
         policy.require(policy.departments or [])
@@ -47,18 +49,19 @@ def fetch_today(settings):
                     "filterType": "IncludeValues",
                     "values": sorted(policy.departments),
                 }
-        # Workers use this private collector too. Drop its idle session before taking a licence.
-        try:
-            response = httpx.post(
-                "http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout",
-                timeout=10,
-                trust_env=False,
-            )
-            response.raise_for_status()
-            if response.json().get("state") != "logged_out":
-                raise ValueError("live_sales_logout_failed")
-        except httpx.ConnectError:
-            pass  # Standalone portal, no private collector session exists.
+        if not shared:
+            # Drop the collector's idle session before taking a separate licence.
+            try:
+                response = httpx.post(
+                    "http://127.0.0.1:8010/api/v1/iiko/connections/primary/logout",
+                    timeout=10,
+                    trust_env=False,
+                )
+                response.raise_for_status()
+                if response.json().get("state") != "logged_out":
+                    raise ValueError("live_sales_logout_failed")
+            except httpx.ConnectError:
+                pass  # Standalone portal, no private collector session exists.
         with TemporaryDirectory(prefix="chaika-live-") as directory:
             root = Path(directory)
 
@@ -79,8 +82,14 @@ def fetch_today(settings):
             return bundle
 
 
+def fetch_today(settings):
+    return fetch_day(settings, datetime.now(ZONE).date())
+
+
 class LiveSales:
-    def __init__(self, settings, *, fetch=fetch_today, clock=monotonic, policy_reader=None):
+    def __init__(
+        self, settings, *, fetch=fetch_today, clock=monotonic, policy_reader=None, report_day=None
+    ):
         self.policy_reader = policy_reader or SyncPolicy
         self.policy_key = None
         self.settings, self.fetch, self.clock = settings, fetch, clock
@@ -89,6 +98,31 @@ class LiveSales:
         self.expires = 0.0
         self.last_success = 0.0
         self.stale = False
+        self.report_day = report_day
+        self.date_lock = Lock()
+        self.previous = None
+
+    def for_day(self, day: date):
+        """A single dated cache never replaces the dashboard's ordinary today cache."""
+        if self.report_day is not None:
+            if day != self.report_day:
+                raise HTTPException(422, "Дата снимка не может изменяться.")
+            return self
+        today = datetime.now(ZONE).date()
+        if day == today:
+            return self
+        if day != today - timedelta(days=1):
+            raise HTTPException(422, "Доступен только текущий или вчерашний календарный день.")
+        with self.date_lock:
+            if self.previous is None or self.previous.report_day != day:
+                self.previous = LiveSales(
+                    self.settings,
+                    fetch=partial(fetch_day, day=day),
+                    clock=self.clock,
+                    policy_reader=self.policy_reader,
+                    report_day=day,
+                )
+            return self.previous
 
     def get(self, scope=None):
         policy = self.policy_reader()
@@ -97,7 +131,7 @@ class LiveSales:
         ):
             return None, {"source": "stored", "status": "sync_paused", "stale": True}
         policy.require(policy.departments or [])
-        today = datetime.now(ZONE).date().isoformat()
+        today = (self.report_day or datetime.now(ZONE).date()).isoformat()
         with self.lock:
             valid_day = (
                 self.bundle
@@ -200,6 +234,9 @@ def report_coverage(bundle, kinds):
             "kind": kind,
             "reviewed": False,
             "checks": bundle["checks"],
+            "department_filter": (
+                bundle["reports"][kind]["info"]["request"].get("filters", {}).get("Department.Id")
+            ),
             "observed_at": datetime.fromisoformat(bundle["reports"][kind]["info"]["received_at"]),
         }
         for kind in kinds

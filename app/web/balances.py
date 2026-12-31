@@ -122,6 +122,7 @@ def read_balances(
     # queries before fetching so the website's pipeline shares a network round trip.
     totals = db.execute(
         LATEST + "SELECT count(*) AS total,sum(i.sum) AS value,"
+        "count(*) FILTER (WHERE i.amount < 0) AS negative_count,"
         "CASE WHEN count(u.id)=count(*) AND count(DISTINCT u.id)=1 "
         "THEN sum(i.amount) END AS amount,"
         "CASE WHEN count(u.id)=count(*) AND count(DISTINCT u.id)=1 "
@@ -151,6 +152,7 @@ def read_balances(
     return {
         "rows": rows,
         "total": totals["total"],
+        "negative_count": totals["negative_count"],
         "filtered_value": totals["value"],
         "filtered_amount": totals["amount"],
         "filtered_unit": totals["unit"],

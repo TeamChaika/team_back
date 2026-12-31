@@ -15,6 +15,7 @@ import pytest
 from fastapi import HTTPException
 from pydantic import SecretStr
 
+from app.web.coverage import ZONE
 from app.web.indicator_cache import PostgresIndicatorCache
 from app.web.indicators import (
     BASE,
@@ -140,7 +141,7 @@ def drain(service):
 
 
 def query():
-    return IndicatorQuery(day=datetime.now(UTC).date())
+    return IndicatorQuery(day=datetime.now(ZONE).date())
 
 
 def expire(cache):

@@ -5,6 +5,7 @@ from datetime import date, timedelta
 from decimal import Decimal, localcontext
 from math import sqrt
 
+from app.web.coverage import partial_days
 from app.web.warehouse_analytics import require_department_report
 
 
@@ -169,14 +170,15 @@ def read_menu_engineering(db, scope, start: date, end: date) -> dict:
     require_department_report(scope)
     expected_days = (end - start).days + 1
     coverage = db.execute(
-        "SELECT d.business_date FROM chaika.sales_report_days d "
+        "SELECT d.business_date,r.observed_at,s.checks FROM chaika.sales_report_days d "
         "JOIN chaika.sales_report_sets s ON s.id=d.current_set_id "
         "JOIN chaika.sales_reports r ON r.set_id=s.id "
         "WHERE d.source_id='primary' AND d.business_date BETWEEN %s AND %s "
         "AND r.kind='dishes' ORDER BY d.business_date",
         (start, end),
     ).fetchall()
-    loaded_dates = [r["business_date"] for r in coverage]
+    incomplete = {r["date"] for r in partial_days(coverage, scope.ids)}
+    loaded_dates = {r["business_date"] for r in coverage} - incomplete
     raw_rows = db.execute(
         "SELECT d.business_date,"
         "NULLIF(x.dimensions->>'DishId','') AS dish_id,"
@@ -202,6 +204,8 @@ def read_menu_engineering(db, scope, start: date, end: date) -> dict:
         lambda: defaultdict(Decimal)
     )
     for r in raw_rows:
+        if r["business_date"] not in loaded_dates:
+            continue
         key = (r["dish_id"], "" if r["dish_id"] else r["dish_name"])
         entry = grouped.get(key)
         if entry is None:
@@ -247,7 +251,7 @@ def read_menu_engineering(db, scope, start: date, end: date) -> dict:
     missing_dates = [
         start + timedelta(days=i)
         for i in range(expected_days)
-        if start + timedelta(days=i) not in set(loaded_dates)
+        if start + timedelta(days=i) not in loaded_dates
     ]
     return {
         "start": start,

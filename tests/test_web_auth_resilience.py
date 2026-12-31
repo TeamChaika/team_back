@@ -164,3 +164,44 @@ def test_user_verification_coalesces_concurrent_requests_and_caches_briefly():
             await auth.client.aclose()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalidate", ["token", "user"])
+def test_invalidation_detaches_pending_verification(invalidate):
+    from uuid import UUID
+
+    uid = UUID("00000000-0000-4000-8000-000000000099")
+
+    async def run():
+        started, complete = asyncio.Event(), asyncio.Event()
+
+        async def handler(request):
+            if started.is_set():
+                return httpx.Response(401)
+            started.set()
+            await complete.wait()
+            return httpx.Response(200, json={"id": str(uid)})
+
+        auth = Auth(
+            WebSettings(
+                _env_file=None, supabase_url="https://auth.example.invalid",
+                anon_key=SECRET, auth_cache_seconds=15,
+            ),
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            pending = asyncio.create_task(auth.user("token"))
+            await asyncio.wait_for(started.wait(), 2)
+            if invalidate == "user":
+                auth.invalidate_user(uid)
+            else:
+                auth.invalidate_token("token")
+            complete.set()
+            await pending
+            with pytest.raises(HTTPException) as error:
+                await auth.user("token")
+            assert error.value.status_code == 401
+        finally:
+            await auth.client.aclose()
+
+    asyncio.run(run())

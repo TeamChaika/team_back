@@ -248,6 +248,41 @@ def test_live_capture_uses_configured_host_sequential_requests_and_logout(tmp_pa
         assert "dishes" not in r.text and "test-token" not in r.text
 
 
+@pytest.mark.parametrize("shared,expected", [(True, "finish_read"), (False, "logout")])
+def test_live_capture_finishes_session_by_mode(monkeypatch, shared, expected):
+    from types import SimpleNamespace
+
+    from fastapi import Response
+
+    from app.schemas.iiko_events import EventsDayQuery
+
+    calls = []
+
+    class Auth:
+        async def finish_read(self):
+            calls.append("finish_read")
+
+        async def logout(self):
+            calls.append("logout")
+
+    async def capture(connections, source_id, day):
+        return {"total": 2}
+
+    monkeypatch.setattr(routes, "capture_events", capture)
+    connections = SimpleNamespace(get_connection=lambda _: SimpleNamespace(auth=Auth()))
+    coroutine = routes.get_events(
+        "rms-one",
+        EventsDayQuery(date=DAY),
+        connections,
+        Response(),
+        SimpleNamespace(iiko_shared_read_sessions=shared),
+    )
+    with pytest.raises(StopIteration) as done:
+        coroutine.send(None)
+    assert done.value.value == {"total": 2}
+    assert calls == [expected]
+
+
 def test_api_auth_scope_error_redaction(tmp_path, monkeypatch):
     def fail(*a):
         raise SyncError("private-payload")

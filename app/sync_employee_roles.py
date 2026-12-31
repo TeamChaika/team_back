@@ -14,6 +14,7 @@ from psycopg.types.json import Jsonb
 from app.core.config import BACKEND_DIR, Settings
 from app.schemas.iiko_employee_roles import EmployeeRolesSnapshot, IikoEmployeeRole
 from app.services.iiko_employee_roles import read_employee_roles, summarize_employee_roles
+from app.services.read_completion import ReadCompletion, complete_read
 from app.sync_inventory import upsert_rows
 from app.sync_references import (
     Source,
@@ -179,7 +180,8 @@ def synchronize_employee_roles(settings: Settings, api_url: str = "http://127.0.
             "INSERT INTO chaika.sync_runs(id,job,status) VALUES(%s,'employee_roles','running')",
             (run_id,),
         )
-        failure, touched, logout_ok = None, False, True
+        failure, touched = None, False
+        completion = ReadCompletion(True, True, False)
         with httpx.Client(base_url=api_url, timeout=180, trust_env=False) as client:
             try:
                 response = client.get("/api/v1/iiko/connections")
@@ -198,19 +200,15 @@ def synchronize_employee_roles(settings: Settings, api_url: str = "http://127.0.
                 failure = error
             finally:
                 if touched:
-                    try:
-                        r = client.post("/api/v1/iiko/connections/primary/logout")
-                        logout_ok = r.status_code == 200 and r.json()["state"] == "logged_out"
-                    except Exception:
-                        logout_ok = False
-        if failure is None and not logout_ok:
+                    completion = complete_read(client, settings, "primary")
+        if failure is None and not completion.completion_ok:
             failure = SyncError("employee_roles_logout_failed")
         if failure is None:
             try:
                 with db.transaction():
                     append_snapshot(db, run_id, snapshot)
                     counts = publish_employee_roles(db, snapshot)
-                    counts["logout_ok"] = logout_ok
+                    counts.update(completion.as_counts())
                     db.execute(
                         "UPDATE chaika.sync_runs SET status='succeeded',finished_at=now(),"
                         "counts=%s WHERE id=%s",
@@ -223,7 +221,7 @@ def synchronize_employee_roles(settings: Settings, api_url: str = "http://127.0.
             db.execute(
                 "UPDATE chaika.sync_runs SET status='failed',finished_at=now(),error_code=%s,"
                 "counts=%s WHERE id=%s",
-                (code, Jsonb({"logout_ok": logout_ok}), run_id),
+                (code, Jsonb(completion.as_counts()), run_id),
             )
             raise SyncError(code) from None
         return {

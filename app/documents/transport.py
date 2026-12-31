@@ -20,7 +20,7 @@ class DocumentTransport:
         self.transport = transport
 
     @contextmanager
-    def session(self):
+    def session(self, *, timeout=None):
         base = self.settings.iiko_url.rstrip("/")
         if (
             not base.startswith("https://")
@@ -32,7 +32,7 @@ class DocumentTransport:
             base += "/resto/api"
         with httpx.Client(
             base_url=base + "/",
-            timeout=httpx.Timeout(60, connect=10),
+            timeout=timeout if timeout is not None else httpx.Timeout(60, connect=10),
             trust_env=False,
             follow_redirects=False,
             transport=self.transport,
@@ -55,7 +55,7 @@ class DocumentTransport:
             finally:
                 if token:
                     try:
-                        client.get("logout", params={"key": token}, timeout=10)
+                        client.get("logout", params={"key": token}, timeout=timeout or 10)
                     except httpx.HTTPError:
                         log.warning("Document iiko logout unavailable")
 
@@ -78,14 +78,18 @@ class DocumentTransport:
         # Retain the existing outgoingInvoice operation; do not silently replace it
         # with internalTransfer or add an unsupported recipient field.
         root = Element("document")
+        receipt = (
+            f"Автоприёмка через 72 часа на склад {target}"
+            if processor is None
+            else f"Принял: {full_name(processor)} [{processor['username']}] на склад {target}"
+        )
         values = {
             "documentNumber": number,
             "dateIncoming": local_time.isoformat(timespec="seconds"),
             "useDefaultDocumentTime": "true",
             "defaultStoreId": str(doc["store_id"]),
             "comment": f"Отправил: {full_name(creator)} [{creator['username']}] "
-            f"со склада {source}\n"
-            f"Принял: {full_name(processor)} [{processor['username']}] на склад {target}",
+            f"со склада {source}\n{receipt}",
         }
         for key, value in values.items():
             SubElement(root, key).text = value

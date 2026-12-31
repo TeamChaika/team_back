@@ -100,13 +100,18 @@ class Auth:
     def invalidate_token(self, token: str | None) -> None:
         if token:
             with self._cache_lock:
-                self._token_cache.pop(self._token_key(token), None)
+                key = self._token_key(token)
+                self._token_cache.pop(key, None)
+                self._inflight.pop(key, None)
 
     def invalidate_user(self, user_id: UUID) -> None:
         with self._cache_lock:
             stale = [key for key, (uid, _) in self._token_cache.items() if uid == user_id]
             for key in stale:
                 self._token_cache.pop(key, None)
+            # Pending lookups have no verified user yet. Detach them so they
+            # cannot supply or cache a result for a request after invalidation.
+            self._inflight.clear()
 
     async def call(self, method: str, path: str, **kwargs):
         # Never log a response body, URL query, email, password or bearer token.
@@ -189,8 +194,8 @@ class Auth:
             raise HTTPException(401, "Войдите в систему.")
         key = self._token_key(token)
         now = time.monotonic()
-        if self._cache_ttl > 0:
-            with self._cache_lock:
+        with self._cache_lock:
+            if self._cache_ttl > 0:
                 cached = self._token_cache.get(key)
                 if cached is not None:
                     uid, expires_at = cached
@@ -198,20 +203,21 @@ class Auth:
                         self._token_cache.move_to_end(key)
                         return uid
                     self._token_cache.pop(key, None)
-        inflight = self._inflight.get(key)
+            inflight = self._inflight.get(key)
+            if inflight is None:
+                loop = asyncio.get_running_loop()
+                future: asyncio.Future[UUID] = loop.create_future()
+                self._inflight[key] = future
         if inflight is not None:
             return await asyncio.shield(inflight)
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[UUID] = loop.create_future()
-        self._inflight[key] = future
         try:
             payload = await self.call("GET", "user", headers={"Authorization": "Bearer " + token})
             try:
                 uid = UUID(payload["id"])
             except (KeyError, TypeError, ValueError):
                 raise HTTPException(401, "Сессия недействительна.") from None
-            if self._cache_ttl > 0:
-                with self._cache_lock:
+            with self._cache_lock:
+                if self._cache_ttl > 0 and self._inflight.get(key) is future:
                     self._token_cache[key] = (uid, time.monotonic() + self._cache_ttl)
                     self._token_cache.move_to_end(key)
                     while len(self._token_cache) > self.MAX_CACHED_TOKENS:
@@ -225,7 +231,9 @@ class Auth:
                 future.exception()
             raise
         finally:
-            self._inflight.pop(key, None)
+            with self._cache_lock:
+                if self._inflight.get(key) is future:
+                    self._inflight.pop(key, None)
 
     def cookies(self, response: Response, payload: dict):
         for name, value, age in [

@@ -156,7 +156,12 @@ def test_inventory_scheduler_requires_document_catalog_refresh(
     analytics_settings = object()
     monkeypatch.setattr(sync_jobs, "ROOT", tmp_path)
 
+    stop = Event()
+
     def inventory(settings, *args, job):
+        from app.sync_references import scheduled_lock_wait_enabled
+
+        assert scheduled_lock_wait_enabled() == (namespace == "scheduled")
         assert job == job_key
         assert settings is analytics_settings
         calls.append("inventory")
@@ -175,7 +180,7 @@ def test_inventory_scheduler_requires_document_catalog_refresh(
             scheduler.Job(job_key, "Inventory"),
             datetime(2026, 10, 19, tzinfo=UTC),
             analytics_settings,
-            Event(),
+            stop,
             namespace=namespace,
         )
 

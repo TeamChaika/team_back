@@ -1,5 +1,6 @@
 """Сессия на каждый настроенный сервер и один метод replication/serverType."""
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -10,6 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
+import psycopg
 from pydantic import TypeAdapter
 
 from app.core.config import BACKEND_DIR, Settings
@@ -24,8 +26,10 @@ from app.schemas.iiko_connections import (
     IikoServerTypeResponse,
 )
 from app.services.iiko_auth import IikoAuthService
+from app.sync_scope import load_scope, source_enabled
 
 logger = logging.getLogger(__name__)
+SHARED_SHUTDOWN_TIMEOUT_SECONDS = 15
 _server_type_adapter = TypeAdapter(IikoServerType)
 
 
@@ -57,13 +61,18 @@ class IikoConnectionsService:
         transport: httpx.AsyncBaseTransport | None = None,
         directory: Path | None = None,
     ) -> None:
+        self._shared_read_sessions = settings.iiko_shared_read_sessions
         definitions = read_connections(settings)
         self._connections = {"primary": Connection("Текущее подключение", settings, primary)}
         for definition, connection_settings in definitions:
             self._connections[definition.id] = Connection(
                 definition.label,
                 connection_settings,
-                IikoAuthService(connection_settings, IikoClient(connection_settings, transport)),
+                IikoAuthService(
+                    connection_settings,
+                    IikoClient(connection_settings, transport),
+                    connection_id=definition.id,
+                ),
             )
         self._directory = directory if directory is not None else BACKEND_DIR / ".local/connections"
 
@@ -156,7 +165,77 @@ class IikoConnectionsService:
     async def logout(self, connection_id: str) -> IikoSessionStatus:
         return await self._get(connection_id).auth.logout()
 
+    async def finish_read(self, connection_id: str) -> IikoSessionStatus:
+        return await self._get(connection_id).auth.finish_read()
+
+    def _enabled_sources(self) -> set[str]:
+        settings = self._connections["primary"].settings
+        if not settings.sync_enabled:
+            return set(self._connections)
+        with psycopg.connect(
+            settings.database_url.get_secret_value(),
+            connect_timeout=5,
+            application_name="iiko-session-housekeeping",
+        ) as db:
+            db.execute("SET TRANSACTION READ ONLY")
+            db.execute("SET LOCAL statement_timeout = '5s'")
+            scope = load_scope(db)
+            if scope.empty:
+                return set()
+            return {
+                key
+                for key in self._connections
+                if key == "primary" or source_enabled(db, key, scope)
+            }
+
+    async def validate_active_sessions(self) -> None:
+        due = [k for k, c in self._connections.items() if c.auth.validation_due()]
+        if not due:
+            return
+        try:
+            enabled = await asyncio.to_thread(self._enabled_sources)
+        except Exception as exc:
+            # No logout, authentication or probe until the selection is known.
+            logger.warning("iiko session selection unavailable: %s", type(exc).__name__)
+            return
+        for connection_id in due:
+            connection = self._connections[connection_id]
+            try:
+                checked = await connection.auth.validate_active_session(
+                    enabled=connection_id in enabled
+                )
+            except IikoError as exc:
+                logger.warning(
+                    "iiko session validation connection_id=%s checked_at=%s reason=%s status=%s",
+                    connection_id,
+                    datetime.now(UTC).isoformat(),
+                    exc.code,
+                    exc.upstream_status_code,
+                )
+            else:
+                if checked:
+                    logger.info(
+                        "iiko session validation connection_id=%s checked_at=%s reason=valid",
+                        connection_id,
+                        datetime.now(UTC).isoformat(),
+                    )
+
+    async def run_session_housekeeping(self) -> None:
+        # A short wake interval keeps each active server close to its own hourly deadline.
+        while True:
+            await asyncio.sleep(60)
+            await self.validate_active_sessions()
+
     async def aclose(self) -> None:
+        if self._shared_read_sessions:
+            try:
+                async with asyncio.timeout(SHARED_SHUTDOWN_TIMEOUT_SECONDS):
+                    await asyncio.gather(
+                        *(connection.auth.aclose() for connection in self._connections.values())
+                    )
+            except TimeoutError:
+                logger.warning("iiko shared shutdown deadline reached; session release unconfirmed")
+            return
         for connection_id, connection in self._connections.items():
             if connection_id != "primary":
                 await connection.auth.aclose()

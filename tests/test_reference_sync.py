@@ -194,6 +194,30 @@ def test_lock_is_released_after_failure(db):
         other.execute("SELECT pg_advisory_unlock(%s)", (LOCK_ID,))
 
 
+def test_dashboard_readers_overlap_but_settings_and_sync_remain_exclusive(db):
+    from app.sync_references import shared_report_lock
+
+    url = os.environ["CHAIKA_TEST_DATABASE_URL"]
+    with (
+        psycopg.connect(url, autocommit=True) as first,
+        psycopg.connect(url, autocommit=True) as second,
+    ):
+        with shared_report_lock(first):
+            with pytest.raises(ValueError, match="cancelled"), shared_report_lock(second):
+                assert not db.execute(
+                    "SELECT pg_try_advisory_xact_lock(%s)", (LOCK_ID,)
+                ).fetchone()[0]
+                raise ValueError("cancelled")
+            with pytest.raises(SyncError, match="sync_already_running"), reference_lock(db):
+                pytest.fail("Exclusive sync overlapped a report")
+        with reference_lock(db):
+            with pytest.raises(SyncError, match="sync_already_running"), shared_report_lock(first):
+                pytest.fail("Report overlapped an exclusive sync")
+        with shared_report_lock(first), shared_report_lock(second):
+            pass
+        assert db.execute("SELECT pg_try_advisory_xact_lock(%s)", (LOCK_ID,)).fetchone()[0]
+
+
 @pytest.mark.parametrize(
     "url",
     [

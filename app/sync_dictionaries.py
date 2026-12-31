@@ -15,6 +15,7 @@ from app.core.config import BACKEND_DIR, Settings
 from app.integrations.iiko.dictionaries import BUNDLED_DICTIONARIES, DICTIONARIES, DictionaryKind
 from app.schemas.iiko_dictionaries import DictionarySnapshot
 from app.services.iiko_dictionaries import MODELS, read_dictionary, summarize_dictionary
+from app.services.read_completion import ReadCompletion, complete_read
 from app.sync_inventory import upsert_rows
 from app.sync_references import (
     Source,
@@ -219,7 +220,8 @@ def synchronize_dictionaries(settings: Settings, api_url: str = "http://127.0.0.
             (run_id,),
         )
         snapshots = {}
-        touched, logout_ok, failure = False, True, None
+        touched, failure = False, None
+        completion = ReadCompletion(True, True, False)
         with httpx.Client(base_url=api_url, timeout=180, trust_env=False) as client:
             try:
                 response = client.get("/api/v1/iiko/connections")
@@ -237,14 +239,8 @@ def synchronize_dictionaries(settings: Settings, api_url: str = "http://127.0.0.
                 failure = error
             finally:
                 if touched:
-                    try:
-                        response = client.post("/api/v1/iiko/connections/primary/logout")
-                        logout_ok = (
-                            response.status_code == 200 and response.json()["state"] == "logged_out"
-                        )
-                    except Exception:
-                        logout_ok = False
-        if failure is None and not logout_ok:
+                    completion = complete_read(client, settings, "primary")
+        if failure is None and not completion.completion_ok:
             failure = SyncError("dictionary_logout_failed")
         if failure is None:
             try:
@@ -252,7 +248,7 @@ def synchronize_dictionaries(settings: Settings, api_url: str = "http://127.0.0.
                     for snap in snapshots.values():
                         append_snapshot(db, run_id, snap)
                     counts, links = publish_dictionaries(db, snapshots)
-                    counts["logout_ok"] = True
+                    counts.update(completion.as_counts())
                     db.execute(
                         "UPDATE chaika.sync_runs SET status='succeeded',finished_at=now(),"
                         "counts=%s WHERE id=%s",
@@ -265,7 +261,7 @@ def synchronize_dictionaries(settings: Settings, api_url: str = "http://127.0.0.
             db.execute(
                 "UPDATE chaika.sync_runs SET status='failed',finished_at=now(),error_code=%s,"
                 "counts=%s WHERE id=%s",
-                (code, Jsonb({"logout_ok": logout_ok}), run_id),
+                (code, Jsonb(completion.as_counts()), run_id),
             )
             raise SyncError(code) from None
         return {

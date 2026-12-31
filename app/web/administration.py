@@ -1,5 +1,6 @@
 """Account provisioning and deposit configuration, available only to portal admins."""
 
+import os
 import re
 from collections import defaultdict
 from contextlib import contextmanager
@@ -12,12 +13,15 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from app.web import employee_passwords, purchase_digest
 from app.web.anomaly_alerts import (
     AnomalyRuleWrite,
     preview_department_alerts,
     read_alert_settings,
     save_alert_rule,
 )
+from app.web.assistant_integration import TimewebWrite, read_timeweb, save_timeweb
+from app.web.auth import ACCESS_COOKIE, LoginLimiter
 from app.web.low_markup_reports import DestinationWrite, read_settings, save_destination
 from app.web.operation_settings import (
     OperationSettingsWrite,
@@ -26,7 +30,7 @@ from app.web.operation_settings import (
     read_venue_settings,
     save_operation_settings,
 )
-from app.web.permissions import ANALYTICS_SECTIONS, SECTIONS, require_admin
+from app.web.permissions import ANALYTICS_SECTIONS, FINANCE_SECTIONS, SECTIONS, require_admin
 from app.web.plans import MonthlyPlanWrite, save_plan
 from app.web.repository import Scope, serial
 
@@ -43,7 +47,7 @@ class DepositGrant(Input):
 class Account(Input):
     display_name: str = Field(min_length=1, max_length=150)
     active: bool = True
-    sections: list[str] = Field(max_length=16)
+    sections: list[str] = Field(max_length=len(SECTIONS))
     warehouse_scope_mode: Literal["all", "selected"] | None = None
     warehouse_ids: list[UUID] | None = Field(default=None, max_length=500)
     all_departments: bool = False
@@ -251,6 +255,8 @@ class Administration:
             warehouse_mode = payload.warehouse_scope_mode or (
                 current.get("warehouse_scope_mode", "all") if current else "all"
             )
+            if FINANCE_SECTIONS.intersection(payload.sections) and warehouse_mode == "selected":
+                raise HTTPException(422, "Для журнала расходов выберите доступ к целым заведениям.")
             if (ANALYTICS_SECTIONS - {"invoices", "outgoing"}).intersection(payload.sections) and (
                 warehouse_mode != "selected"
                 and not (payload.all_departments or payload.department_ids)
@@ -316,12 +322,18 @@ class Administration:
             if {row["id"] for row in stores} != set(payload.warehouse_ids):
                 raise HTTPException(422, "Выбран неизвестный склад iiko.")
         departments = db.execute(
-            "SELECT id FROM chaika.corporate_nodes WHERE source_id='primary' AND type IN "
+            "SELECT id,type FROM chaika.corporate_nodes WHERE source_id='primary' AND type IN "
             "('DEPARTMENT','CENTRALSTORE','MANUFACTURE') AND id=ANY(%s::uuid[])",
             (payload.department_ids,),
         ).fetchall()
         if {r["id"] for r in departments} != set(payload.department_ids):
             raise HTTPException(422, "Выбрано неизвестное заведение iiko.")
+        if (
+            FINANCE_SECTIONS.intersection(payload.sections)
+            and not payload.all_departments
+            and not any(row["type"] == "DEPARTMENT" for row in departments)
+        ):
+            raise HTTPException(422, "Выберите хотя бы одно заведение для журнала расходов.")
         venues = db.execute(
             "SELECT name FROM chaika_deposits.qr_enterprises UNION SELECT DISTINCT venue "
             "AS name FROM chaika_deposits.deposits WHERE venue IS NOT NULL"
@@ -441,14 +453,27 @@ class Administration:
 def create_admin_router(access, repo, web, store=None):
     router = APIRouter(prefix="/api/management", tags=["management"])
     store = store or Administration(repo)
+    resets = LoginLimiter(5)
+    Caller = Annotated[Scope, Depends(access)]
 
     async def admin(request: Request, scope: Annotated[Scope, Depends(access)]):
         require_admin(scope.user)
+        if request.url.path.startswith(("/api/management/anomaly-alerts", "/api/management/plans")):
+            if os.getenv("RESTCONTROL_RUNTIME_MODE") == "tenant" or scope.warehouse_restricted:
+                raise HTTPException(403, "Этот раздел доступен только на уровне заведения.")
         if request.method != "GET":
             request.app.state.auth.check_origin(request)
         return scope.user["id"]
 
     Admin = Annotated[UUID, Depends(admin)]
+
+    @router.get("/integrations/timeweb")
+    def timeweb_settings(actor: Admin, scope: Caller):
+        return read_timeweb(store.repo, web, scope.user)
+
+    @router.post("/integrations/timeweb")
+    def update_timeweb_settings(payload: TimewebWrite, actor: Admin, scope: Caller):
+        return save_timeweb(store, web, scope.user, payload)
 
     @router.get("/low-markup-reports")
     def low_markup_reports(actor: Admin):
@@ -458,9 +483,17 @@ def create_admin_router(access, repo, web, store=None):
     def update_low_markup_reports(department_id: UUID, payload: DestinationWrite, actor: Admin):
         return save_destination(store, actor, department_id, payload)
 
+    @router.get("/purchase-digest")
+    def purchase_digest_settings(actor: Admin):
+        return purchase_digest.read_settings(store)
+
+    @router.put("/purchase-digest/{department_id}")
+    def update_purchase_digest(department_id: UUID, payload: DestinationWrite, actor: Admin):
+        return purchase_digest.save_destination(store, actor, department_id, payload)
+
     @router.get("/anomaly-alerts")
     def anomaly_alerts(actor: Admin):
-        return read_alert_settings(store)
+        return read_alert_settings(store, actor)
 
     @router.post("/anomaly-alerts/{department_id}")
     def update_anomaly_alerts(department_id: UUID, payload: AnomalyRuleWrite, actor: Admin):
@@ -468,7 +501,7 @@ def create_admin_router(access, repo, web, store=None):
 
     @router.post("/anomaly-alerts/{department_id}/preview")
     def preview_anomaly_alerts(department_id: UUID, actor: Admin):
-        return preview_department_alerts(store, department_id)
+        return preview_department_alerts(store, department_id, actor)
 
     @router.post("/plans")
     def update_monthly_plan(payload: MonthlyPlanWrite, actor: Admin):
@@ -491,8 +524,36 @@ def create_admin_router(access, repo, web, store=None):
         return save_operation_settings(store, actor, payload)
 
     @router.get("/accounts")
-    def accounts(actor: Admin):
-        return store.catalog()
+    def accounts(actor: Admin, scope: Caller):
+        directory = store.catalog()
+        allowed = bool(web.auth_admin_key.get_secret_value()) and employee_passwords.can_issue(
+            scope.user
+        )
+        for employee in directory["users"]:
+            employee["can_reset_password"] = allowed and employee_passwords.eligible(
+                actor, employee
+            )
+        return directory
+
+    @router.post("/accounts/{user_id}/reset-password")
+    async def reset_password(
+        user_id: UUID, payload: employee_passwords.EmployeePasswordReset,
+        request: Request, actor: Admin, scope: Caller,
+    ):
+        if not employee_passwords.can_issue(scope.user) or user_id == actor:
+            raise HTTPException(403, "Сброс пароля сотрудника доступен только владельцу сети.")
+        if not web.auth_admin_key.get_secret_value():
+            raise HTTPException(503, "Сброс пароля не настроен.")
+        resets.check(str(actor))
+        await employee_passwords.confirm_owner(
+            request.app.state.auth, actor, request.cookies[ACCESS_COOKIE], payload.owner_password
+        )
+        try:
+            return await run_in_threadpool(
+                employee_passwords.issue, store, actor, user_id, payload.revision, web
+            )
+        finally:
+            request.app.state.auth.invalidate_user(user_id)
 
     @router.post("/accounts", status_code=201)
     async def create_account(payload: NewAccount, request: Request, actor: Admin):

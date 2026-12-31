@@ -7,10 +7,14 @@ The database session lock covers collection, publication and iiko logout.
 import argparse
 import hashlib
 import json
+import logging
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
+from time import monotonic
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -30,10 +34,15 @@ from app.services.iiko_topology import (
     read_departments,
     read_replication,
 )
+from app.services.read_completion import complete_read
 from app.snapshot_archive import archive_snapshot
 from app.sync_scope import active_sources, load_scope, reference_ids, skipped
 
+log = logging.getLogger(__name__)
 LOCK_ID = 7623011091001
+# One scheduler call only. Request handlers, CLI tools and unrelated workers
+# must not inherit a process-wide retry setting.
+_scheduled: ContextVar[tuple[str, Event] | None] = ContextVar("scheduled_lock", default=None)
 
 
 class SyncError(Exception):
@@ -41,14 +50,97 @@ class SyncError(Exception):
 
 
 @contextmanager
+def sync_lock_scope(job: str, stop: Event | None):
+    """Enable bounded lock acquisition in the scheduled loader and its substeps."""
+    token = _scheduled.set((job, stop) if stop is not None else None)
+    try:
+        yield
+    finally:
+        _scheduled.reset(token)
+
+
+def scheduled_lock_wait_enabled() -> bool:
+    return _scheduled.get() is not None
+
+
+def _observed_lock_holders(db):
+    # Best-effort snapshot after a failed try. Do not log arbitrary application
+    # names, client addresses, SQL, connection strings or backend identifiers.
+    try:
+        rows = db.execute(
+            "SELECT DISTINCT CASE WHEN a.application_name IN "
+            "('chaika-indicators','chaika-live-sales','chaika-shift-now','chaika-inventory-sync') "
+            "THEN a.application_name WHEN l.mode='ShareLock' THEN 'other-shared' "
+            "ELSE 'other-exclusive' END FROM pg_locks l "
+            "LEFT JOIN pg_stat_activity a ON a.pid=l.pid "
+            "WHERE l.locktype='advisory' AND l.granted AND l.objsubid=1 "
+            "AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()) "
+            "AND ((l.classid::bigint << 32) + l.objid::bigint)=%s ORDER BY 1",
+            (LOCK_ID,),
+        ).fetchall()
+    except psycopg.Error:
+        return "unavailable"
+    return ",".join(row[0] for row in rows) or "released"
+
+
+def _try_lock(db, query):
+    """Poll only the lock, never an iiko read, a publication or an entire batch."""
+    policy = _scheduled.get()
+    if policy is None:
+        return db.execute(query, (LOCK_ID,)).fetchone()[0]
+
+    job, stop = policy
+    deadline = monotonic() + 15
+    first_conflict = True
+    while not stop.is_set():
+        if db.execute(query, (LOCK_ID,)).fetchone()[0]:
+            return True
+        if first_conflict:
+            first_conflict = False
+            log.info("Scheduled %s waiting for lock, observed %s", job, _observed_lock_holders(db))
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise SyncError("sync_already_running")
+        if stop.wait(min(0.25, remaining)):
+            break
+    raise SyncError("scheduled_sync_interrupted")
+
+
+def _check_lock_stop():
+    policy = _scheduled.get()
+    if policy is not None and policy[1].is_set():
+        raise SyncError("scheduled_sync_interrupted")
+
+
+@contextmanager
 def reference_lock(db: psycopg.Connection):
-    if not db.execute("SELECT pg_try_advisory_lock(%s)", (LOCK_ID,)).fetchone()[0]:
+    if not _try_lock(db, "SELECT pg_try_advisory_lock(%s)"):
         raise SyncError("sync_already_running")
     try:
+        _check_lock_stop()
         yield
     finally:
         # Release explicitly: the pooler can keep the underlying PG session alive.
         db.execute("SELECT pg_advisory_unlock(%s)", (LOCK_ID,))
+
+
+@contextmanager
+def shared_report_lock(db: psycopg.Connection):
+    """Allow concurrent collector reads, excluding sync and scope changes."""
+    if not _try_lock(db, "SELECT pg_try_advisory_lock_shared(%s)"):
+        # Wait briefly for a publisher. Only the lock survives this transaction,
+        # so the dedicated autocommit connection stays idle during iiko requests.
+        try:
+            with db.transaction():
+                db.execute("SET LOCAL lock_timeout = '4s'")
+                db.execute("SELECT pg_advisory_lock_shared(%s)", (LOCK_ID,))
+        except psycopg.errors.LockNotAvailable:
+            raise SyncError("sync_already_running") from None
+    try:
+        _check_lock_stop()
+        yield
+    finally:
+        db.execute("SELECT pg_advisory_unlock_shared(%s)", (LOCK_ID,))
 
 
 @dataclass(frozen=True)
@@ -370,6 +462,7 @@ def synchronize(settings: Settings, api_url: str, output: Path) -> dict:
         )
         db.execute("INSERT INTO chaika.sync_runs (id,status) VALUES (%s,'running')", (run_id,))
         snapshots, touched, logout_errors = {}, [], []
+        session_retained = {}
         counts, failure = {}, None
         with httpx.Client(
             base_url=api_url, timeout=180, trust_env=False, follow_redirects=False
@@ -409,11 +502,9 @@ def synchronize(settings: Settings, api_url: str, output: Path) -> dict:
                 failure = error
             finally:
                 for source_id in touched:
-                    try:
-                        result = request("POST", f"/connections/{source_id}/logout")
-                        if result["state"] != "logged_out":
-                            raise SyncError("logout_not_confirmed")
-                    except Exception:
+                    completion = complete_read(client, settings, source_id)
+                    session_retained[source_id] = completion.session_retained
+                    if not completion.completion_ok:
                         logout_errors.append(source_id)
             if logout_errors and failure is None:
                 failure = SyncError("logout_failed")
@@ -423,6 +514,8 @@ def synchronize(settings: Settings, api_url: str, output: Path) -> dict:
                     with db.transaction():
                         counts = publish(db, sources, snapshots, physical_sources=physical_sources)
                         counts.update(scope.metadata())
+                        counts["completion_ok"] = True
+                        counts["session_retained"] = any(session_retained.values())
                         db.execute(
                             "UPDATE chaika.sync_runs SET status='succeeded',finished_at=now(),"
                             "counts=%s WHERE id=%s",
@@ -437,7 +530,14 @@ def synchronize(settings: Settings, api_url: str, output: Path) -> dict:
                 "counts=%s WHERE id=%s",
                 (
                     code,
-                    Jsonb({"raw_snapshots": len(snapshots), "logout_errors": logout_errors}),
+                    Jsonb(
+                        {
+                            "raw_snapshots": len(snapshots),
+                            "logout_errors": logout_errors,
+                            "completion_ok": not logout_errors,
+                            "session_retained": any(session_retained.values()),
+                        }
+                    ),
                     run_id,
                 ),
             )
@@ -449,6 +549,8 @@ def synchronize(settings: Settings, api_url: str, output: Path) -> dict:
             "counts": counts,
             "error_code": code,
             "logout_errors": logout_errors,
+            "completion_ok": not logout_errors,
+            "session_retained": any(session_retained.values()),
             "finished_at": datetime.now(UTC).isoformat(),
         }
         output.parent.mkdir(parents=True, exist_ok=True)

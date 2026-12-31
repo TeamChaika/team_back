@@ -20,6 +20,7 @@ from app.core.config import BACKEND_DIR, Settings
 from app.schemas.iiko_cash_shifts import CashShift, CashShiftsQuery, CashShiftsResponse
 from app.schemas.sync_jobs import CashShiftSyncQuery
 from app.services.iiko_cash_shifts import read_cash_shifts
+from app.services.read_completion import ReadCompletion, complete_read
 from app.sync_references import (
     Source,
     SyncError,
@@ -272,7 +273,8 @@ def synchronize_cash_shifts(
             "VALUES(%s,'cash_shifts','running',%s)",
             (run_id, Jsonb(counts)),
         )
-        days, failure, touched, logout_ok = [], None, False, True
+        days, failure, touched = [], None, False
+        completion = ReadCompletion(True, True, False)
         with httpx.Client(base_url=api_url, timeout=180, trust_env=False) as client:
 
             def get(path, **kwargs):
@@ -326,13 +328,9 @@ def synchronize_cash_shifts(
                 failure = error
             finally:
                 if touched:
-                    try:
-                        r = client.post("/api/v1/iiko/connections/primary/logout")
-                        logout_ok = r.status_code == 200 and r.json()["state"] == "logged_out"
-                    except Exception:
-                        logout_ok = False
-        counts["logout_ok"] = logout_ok
-        if failure is None and not logout_ok:
+                    completion = complete_read(client, settings, "primary")
+        counts.update(completion.as_counts())
+        if failure is None and not completion.completion_ok:
             failure = SyncError("cash_shifts_logout_failed")
         code = (
             (str(failure) if isinstance(failure, SyncError) else type(failure).__name__)
