@@ -37,6 +37,7 @@ from app.web.assistant import Context as AssistantContext
 from app.web.assistant import DataTools, Message, answer_question
 from app.web.assistant_briefing import daily_briefing
 from app.web.assistant_integration import can_manage_timeweb, current_settings
+from app.web.assistant_stock import stock_client
 from app.web.assistant_store import AssistantStore
 from app.web.auth import ACCESS_COOKIE, REFRESH_COOKIE, Auth, Login, LoginLimiter, login_candidates
 from app.web.commercial_invoices import create_commercial_invoices_router
@@ -760,6 +761,7 @@ def create_portal(
         service = getattr(request.app.state, "documents", None)
         return dict(
             live_sales=live_sales, indicators=indicators, shifts=shift_now,
+            stock_reader=stock_client(settings),
             documents=service if web.documents_enabled and hasattr(service, "database") else None,
         )
 

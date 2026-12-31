@@ -1,5 +1,7 @@
 """Allowlisted reads for the portal and scheduler on the private collector only."""
 
+import asyncio
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
@@ -12,6 +14,7 @@ from app.api.dependencies import IikoAuthDependency, IikoConnectionsDependency, 
 from app.api.routes.sync_jobs import authorize
 from app.schemas.iiko_cash_shifts import CashShiftsQuery
 from app.services.shared_reports import read_source
+from app.services.stock_ledger import StockRead, read_ledger
 
 
 def require_shared(
@@ -74,6 +77,23 @@ Limits = Annotated[dict, Depends(read_limits)]
 @router.post("/sales")
 async def sales(body: SalesRead, auth: IikoAuthDependency, limits: Limits):
     return await raw_response(auth.download_daily_sales, query=body, **limits)
+
+
+@router.post("/stock")
+async def stock(body: StockRead, auth: IikoAuthDependency, request: Request):
+    try:
+        async with asyncio.timeout(58):
+            if body.product:
+                report = await read_ledger(auth, body)
+            else:
+                report = await request.app.state.inventory_mirror.read(body)
+    except (ValueError, ArithmeticError, KeyError, TypeError, TimeoutError, OSError) as exc:
+        raise HTTPException(503, "Сверка iiko недоступна.") from exc
+    return Response(
+        json.dumps(report, default=str, ensure_ascii=False),
+        media_type="application/json",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/columns")

@@ -1,6 +1,7 @@
 """Создание приложения и подключение маршрутов."""
 
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -33,6 +34,8 @@ from app.services.iiko_stores import IikoStoresService
 from app.services.iiko_topology import IikoTopologyService
 from app.services.iiko_transfers import IikoTransfersService
 from app.services.iiko_writeoffs import IikoWriteoffsService
+from app.services.shared_reports import read_source
+from app.services.stock_inventory import InventoryCache
 from app.services.sync_jobs import SyncJobError, SyncJobsService
 
 
@@ -111,6 +114,16 @@ def create_app(
         application.state.iiko_daily_sales = IikoDailySalesService(
             settings, service, olap_sales_directory
         )
+        mirror = InventoryCache(service, Path(".local/inventory-v1") / read_source(settings))
+        application.state.inventory_mirror = mirror
+        refresh = (
+            asyncio.create_task(mirror.refresh())
+            if settings.iiko_shared_read_sessions
+            and settings.sync_enabled
+            and os.getenv("CHAIKA_RUNTIME_ROLE") == "worker"
+            and os.getenv("RESTCONTROL_RUNTIME_MODE") != "tenant"
+            else None
+        )
         housekeeping = (
             asyncio.create_task(connections.run_session_housekeeping())
             if settings.iiko_shared_read_sessions
@@ -120,6 +133,10 @@ def create_app(
             yield
         finally:
             try:
+                if refresh is not None:
+                    refresh.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await refresh
                 if housekeeping is not None:
                     housekeeping.cancel()
                     with suppress(asyncio.CancelledError):
