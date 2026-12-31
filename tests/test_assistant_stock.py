@@ -273,3 +273,45 @@ def test_timeweb_formats_from_server_once_and_never_treats_failure_as_zero(monke
         else:
             assert "сходится" in answer and "№4" in answer and "01.01.2024" in answer
             assert str(A) not in answer and str(P) not in answer
+
+
+def test_long_network_rankings_keep_all_documents_and_fit_chat_storage():
+    from app.web.assistant_stock_answer import stock_request
+
+    places = {
+        f"Ресторан {i}": [
+            dict(
+                name=f"Продукт {n}",
+                code=f"{i}-{n}",
+                unit="шт",
+                qty=23,
+                value=20,
+                docs=[("2024-02-02", f"{i}-{n}-{j}", "Кухня") for j in range(18)],
+            )
+            for n in range(20)
+        ]
+        for i in range(7)
+    }
+    data = dict(view="shortages", period="2024", oldest="2024-02-01T10:00:00", ranking=places)
+    answers = []
+    for i in range(1, 16):
+        answer = stock_reply(data, page=i)
+        assert 0 < len(answer) <= 16000
+        assert f"Страница {i} из " in answer
+        answers.append(answer)
+        if "Следующая" not in answer:
+            break
+    output = "".join(answers)
+    assert 1 < len(answers) < 15 and output.count("№") == 7 * 20 * 18
+    assert "№6-19-17" in answers[-1]
+    assert "Доступно" in stock_reply(data, page=99)
+    q = "Топ-20 недостач за 2024 год"
+    history = [dict(question=q, answer=answers[0]), dict(question="страница 2", answer=answers[1])]
+    assert stock_request("страница 3", history) == (q, 3)
+    assert stock_request(q + " страница 4", []) == (q, 4)
+    assert stock_request("страница 3", []) == ("страница 3", 1)
+    assert stock_request("иной вопрос", history) == ("иной вопрос", 1)
+    assert stock_request("страница 2", [dict(question="цены", answer="другое")]) == (
+        "страница 2",
+        1,
+    )
