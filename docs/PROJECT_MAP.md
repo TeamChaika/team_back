@@ -48,7 +48,7 @@
 
 ## Три процесса, которые нельзя смешивать
 
-Для раздельного выпуска Dashboard см. [проверку и переключение версий](../ops/rolling/README.md).
+Для раздельного выпуска Dashboard см. [автоматическую проверку истории Git, CI и переключение версий](../ops/rolling/README.md).
 Роль `CHAIKA_RUNTIME_ROLE` задаёт [режим процесса](../app/runtime_roles.py).
 В режиме `worker` с `CHAIKA_EXTERNAL_COLLECTOR=1` сборщик обслуживается отдельно.
 

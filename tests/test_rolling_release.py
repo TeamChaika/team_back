@@ -215,7 +215,7 @@ def test_rollback_starts_parked_slot_before_readiness(tmp_path, monkeypatch):
     monkeypatch.setattr(r, "promote", lambda a, b: actions.append(("promote", b["slot"])))
     r.rollback()
     assert actions == [("start", "standby"), ("promote", "blue")]
-    assert r.active() == previous
+    assert r.active() == previous | {"accepted": {"back": old["back"], "front": old["front"]}}
     assert (tmp_path / "hold").exists()
 
 

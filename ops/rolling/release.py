@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from urllib import error, request
@@ -332,8 +333,10 @@ def switch(state):
     docker("exec", EDGE, "nginx", "-c", "/routes/current.conf", "-s", "reload")
 
 
-def promote(old, new):
+def promote(old, new, *, before_switch=None):
     check(stable(lambda: healthy(new["slot"])), "readiness failed; active slot unchanged")
+    if before_switch is not None:
+        before_switch()
     try:
         switch(new)
         check(
@@ -503,36 +506,201 @@ def replace_idle(slot, state, row, sha):
     launch(slot, row, row["Image"], sha)
 
 
+BRANCH = "chaikaiiko"
+REPOS = {"back": "TeamChaika/team_back", "front": "TeamChaika/team_front"}
+
+
+class ReleaseBlocked(RuntimeError):
+    """Refused before changing the standby or touching the web root."""
+
+
+def repository_url(component):
+    return f"https://github.com/{REPOS[component]}.git"
+
+
+def git(*args, cwd=None):
+    # No local credentials/config, checkout, hooks, shallow history or replacement refs.
+    env = {
+        "PATH": os.defpath,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    location = ("-C", str(cwd or Path.cwd().anchor))
+    return run("git", "--no-replace-objects", *location, *args, env=env, timeout=25)
+
+
+def check_ci(component, revision):
+    repo = REPOS[component]
+    url = (
+        f"https://api.github.com/repos/{repo}/actions/workflows/ci.yml/runs"
+        f"?event=push&branch={BRANCH}&per_page=1&head_sha={revision}"
+    )
+    req = request.Request(
+        url, headers={"Accept": "application/vnd.github+json", "Cache-Control": "no-cache"}
+    )
+    try:
+        with HTTP.open(req, timeout=10) as response:
+            result = json.load(response)["workflow_runs"][0]
+        valid = (
+            result["repository"]["full_name"] == repo
+            and result["head_sha"] == revision
+            and result["head_branch"] == BRANCH
+            and result["path"] == ".github/workflows/ci.yml"
+            and result["event"] == "push"
+            and result["status"] == "completed"
+            and result["conclusion"] == "success"
+        )
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        valid = False
+    check(valid, f"{component} {revision[:12]}: successful push CI not confirmed")
+
+
+def accepted(state):
+    # Explicit rollback restores service, but never lowers the last accepted baseline.
+    return state.get("accepted", {key: state[key] for key in REPOS})
+
+
+def verify_history(state, component, revision):
+    check(component in REPOS, "expected back or front")
+    baselines = {state[component], accepted(state)[component]}
+    check(
+        all(isinstance(x, str) and REVS.fullmatch(x) for x in [revision, *baselines]),
+        f"{component}: invalid revision",
+    )
+    ref = "refs/heads/" + BRANCH
+    label = f"{component} {revision[:12]}"
+    # Only commit objects are needed. Avoid sharing an old FETCH_HEAD across retries.
+    with tempfile.TemporaryDirectory(prefix="chaika-parents-") as directory:
+        git("init", "--bare", "--quiet", cwd=directory)
+        git(
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--filter=tree:0",
+            repository_url(component),
+            ref,
+            cwd=directory,
+        )
+        check(
+            git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=directory) == revision,
+            f"{label}: not the current {BRANCH} head",
+        )
+        tree = git("show", "-s", "--format=%T", revision, cwd=directory)
+        for live in sorted(baselines):
+            if live == revision:
+                continue
+            try:
+                git("merge-base", "--is-ancestor", live, revision, cwd=directory)
+            except RuntimeError:
+                raise RuntimeError(f"{label}: cannot prove ancestor {live[:12]}") from None
+            # A revert can preserve ancestry while restoring an older snapshot verbatim.
+            history = git("log", "--format=%T", live, cwd=directory).splitlines()
+            check(
+                history and (tree == history[0] or tree not in history),
+                f"{label}: restored an older Git tree; use explicit rollback",
+            )
+    check_ci(component, revision)
+    print("Verified", component, revision, "ancestors", *sorted(baselines), "push CI green")
+
+
+def verify_serving(state):
+    slot = state["slot"]
+    check(slot in PORT and route_is(state), "unexpected active route")
+    row = inspect(PREFIX + slot)
+    check(
+        row
+        and row["State"]["Running"]
+        and row["Config"]["Labels"].get("chaika.slot") == slot
+        and row["Config"]["Labels"].get("chaika.version") == state["back"],
+        "active slot does not match the recorded version",
+    )
+
+
+def identity(row, project):
+    revision = candidate(row, project)
+    check(
+        revision
+        and envs(row).get("SOURCE_COMMIT") == revision
+        and envs(row).get("COOLIFY_BRANCH") == BRANCH,
+        "staging source, branch or image is not confirmed",
+    )
+    return row["Id"], row["Image"], revision
+
+
+def verify_pair(old, changes, row, web):
+    # A pending CI run must not consume the public API budget every timer tick.
+    # Cache only refusals for the same pair, never a successful verification.
+    retry = ROOT / "history-retry.json"
+    builds = [item and item.get("Id") for item in (row, web)]
+    pair_key = hashlib.sha256(
+        json.dumps([old, changes, builds], sort_keys=True).encode()
+    ).hexdigest()
+    if retry.is_file():
+        last = json.loads(retry.read_text())
+        if pair_key == last["key"] and 0 <= time.time() - last["at"] < 180:
+            raise ReleaseBlocked("history gate: retry deferred for this build pair")
+    try:
+        verify_serving(old)
+        ids = identity(row, BACK), identity(web, FRONT)
+        for component, revision in changes.items():
+            verify_history(old, component, revision)
+        retry.unlink(missing_ok=True)
+        return ids
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        KeyError,
+        TypeError,
+        ValueError,
+        RuntimeError,
+    ) as exc:
+        save(retry, {"key": pair_key, "at": time.time()})
+        # Never pass subprocess arguments, upstream bodies or credentials to the journal.
+        reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+        raise ReleaseBlocked("history gate: " + reason) from None
+
+
+def recheck(old, changes, ids):
+    for key, expected in changes.items():
+        ref = "refs/heads/" + BRANCH
+        head = git("ls-remote", "--exit-code", repository_url(key), ref)
+        check(head == expected + "\t" + ref, f"{key}: {BRANCH} changed during staging")
+    check(active() == old and not (ROOT / "hold").exists(), "release paused or state changed")
+    verify_serving(old)
+    current = identity(source(BACK), BACK), identity(source(FRONT), FRONT)
+    check(ids == current, "staging containers changed before switch")
+
+
 def reconcile(force=False):
     old = active()
     row, web = source(BACK), source(FRONT)
     revision, site = candidate(row, BACK), candidate(web, FRONT)
-    new = old.copy()
+    changes = {}
     if revision and (row["Id"] != old["source"] or force):
+        changes["back"] = revision
+    elif force:
+        raise ReleaseBlocked("no healthy staging API")
+    if site and site != old["front"]:
+        changes["front"] = site
+    if not changes:
+        return
+
+    # Validate the entire pair before replacing even an idle rollback container.
+    ids = verify_pair(old, changes, row, web)
+    new = old | changes | {"accepted": accepted(old) | changes}
+    if "back" in changes:
         slot = "green" if old["slot"] == "blue" else "blue"
-        # Candidates must contain this deployment contract before they are even started.
         check(
             docker("exec", row["Id"], "test", "-f", "/app/app/runtime_roles.py", must=True) == "",
             "deployment roles missing",
         )
         replace_idle(slot, old, row, revision)
-        new.update(slot=slot, back=revision, source=row["Id"])
-    elif force:
-        raise RuntimeError("no healthy staging API")
-    if site and site != old["front"]:
+        new.update(slot=slot, source=row["Id"])
+    if "front" in changes:
         frontend(web, site, old["front"])
-        new.update(front=site)
-    if new == old:
-        return
-    if new["slot"] != old["slot"]:
-        check(stable(lambda: healthy(new["slot"])), "inactive release not ready")
-        latest = source(BACK)
-        check(
-            candidate(latest, BACK) == revision and latest["Id"] == row["Id"], "superseded release"
-        )
-    if site:
-        check(candidate(source(FRONT), FRONT) == site, "frontend changed during activation")
-    promote(old, new)
+    promote(old, new, before_switch=lambda: recheck(old, changes, ids))
     save(ROOT / "previous.json", old)
     save(STATE, new)
     print("Promoted", new["slot"], new["back"], new["front"])
@@ -540,6 +708,7 @@ def reconcile(force=False):
 
 def rollback():
     old, new = active(), json.loads((ROOT / "previous.json").read_text())
+    new["accepted"] = accepted(old)
     row = inspect(PREFIX + new["slot"])
     check(
         row and row["Config"]["Labels"].get("chaika.version") == new["back"],
@@ -559,6 +728,7 @@ def rollback():
 def status():
     state = active()
     print("Serving", state["slot"], state["back"], state["front"])
+    print("History gate", BRANCH, "accepted", *(accepted(state)[k] for k in REPOS))
     for kind in ("blue", "green", "collector", "worker"):
         row = inspect(PREFIX + kind)
         if row:
@@ -598,7 +768,7 @@ def acquire_release_lock(lock, action):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "action", choices=["bootstrap", "sync", "rotate", "rollback", "status", "boot"]
+        "action", choices=["bootstrap", "sync", "rotate", "rollback", "status", "boot", "verify"]
     )
     parser.add_argument("versions", nargs="*")
     args = parser.parse_args()
@@ -607,6 +777,11 @@ def main():
             return
         if args.action == "bootstrap":
             bootstrap(*args.versions)
+        elif args.action == "verify":
+            check(len(args.versions) == 2, "verify back|front <SHA>")
+            state = active()
+            verify_serving(state)
+            verify_history(state, *args.versions)
         elif args.action == "status":
             status()
         elif args.action == "rollback":
@@ -627,7 +802,12 @@ def main():
             if not (ROOT / "hold").exists():
                 try:
                     reconcile(args.action == "rotate")
-                finally:
+                except ReleaseBlocked:
+                    raise
+                except Exception:
+                    retire_idle(active())
+                    raise
+                else:
                     retire_idle(active())
 
 
